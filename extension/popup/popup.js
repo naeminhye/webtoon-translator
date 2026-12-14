@@ -8,6 +8,7 @@ const THEME_KEY   = 'wt:settings-theme'; // shares the same key settings.js's in
 const LOCALE_KEY  = 'wt:locale';         // shares the same key settings.js's initLocale writes
 
 let activeTabId = null;
+let activeMeta = null;
 
 // No toggle here — just follow whatever the user already picked in Settings
 // (theme.css falls back to prefers-color-scheme when nothing's stored), so
@@ -28,6 +29,7 @@ function refreshMeta() {
   chrome.tabs.sendMessage(activeTabId, { type: 'GET_META' }, (meta) => {
     if (chrome.runtime.lastError || !meta) return;
 
+    activeMeta = meta;
     $('no-chapter').classList.add('hidden');
     $('chapter-info').classList.remove('hidden');
     $('action-buttons').classList.remove('hidden');
@@ -77,16 +79,34 @@ async function init() {
     const on = e.target.checked;
     await chrome.storage.local.set({ [ENABLED_KEY]: on });
     applyEnabledUI(on);
-    if (activeTabId) {
-      chrome.tabs.sendMessage(activeTabId, { type: 'SET_ENABLED', enabled: on }, () => {
-        void chrome.runtime.lastError;
-        if (on) setTimeout(refreshMeta, 400);
-      });
-    }
+    if (on) setTimeout(refreshMeta, 400);
   });
 
   const openSettings = () => chrome.tabs.create({ url: chrome.runtime.getURL('popup/settings.html') });
   $('btn-settings').addEventListener('click', openSettings);
+  $('btn-export').addEventListener('click', async () => {
+    try {
+      const result = await chrome.runtime.sendMessage({ type: 'EXPORT_CHAPTER', payload: activeMeta });
+      if (!result?.ok) throw new Error(result?.error || 'Export failed');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(result.exportData, null, 2)], { type: 'application/json' }));
+      const a = document.createElement('a');
+      a.href = url; a.download = `webtoon_${activeMeta.site}_${activeMeta.titleId}.json`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      $('backup-status').textContent = 'Backup exported.';
+    } catch (err) { $('backup-status').textContent = err.message; }
+  });
+  $('btn-import').addEventListener('click', () => $('import-file').click());
+  $('import-file').addEventListener('change', async e => {
+    try {
+      const file = e.target.files[0];
+      if (!file) return;
+      if (file.size > 10 * 1024 * 1024) throw new Error('Backup is too large (maximum 10 MB)');
+      const result = await chrome.runtime.sendMessage({ type: 'IMPORT_FILE', payload: { jsonString: await file.text() } });
+      if (!result?.ok) throw new Error(result?.error || 'Import failed');
+      $('backup-status').textContent = `Imported ${result.imported} annotations. Reload the chapter to show them.`;
+    } catch (err) { $('backup-status').textContent = err.message; }
+    e.target.value = '';
+  });
 
   if (__DEV_TOOLS__) {
     $('btn-panel')?.addEventListener('click', () => { chrome.tabs.sendMessage(activeTabId, { type: 'TOGGLE_PANEL' }); window.close(); });

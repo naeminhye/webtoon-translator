@@ -32,6 +32,8 @@ if (typeof WT_I18N !== 'undefined' && chrome?.storage?.local) {
   });
 }
 
+const annotationKey = WT_Annotations.key;
+
 const SITES = { NAVER: 'naver', RIDI: 'ridi', KAKAO: 'kakao' };
 const MSG    = {
   SAVE_TRANSLATIONS: 'SAVE_TRANSLATIONS',
@@ -527,7 +529,7 @@ class FixedOverlayLayer {
 
   /** Render a translated bubble at the given bbox (% of img) */
   upsertBubble(img, annotation) {
-    const key = `${annotation.imageHash}::${annotation.bbox.x.toFixed(1)}::${annotation.bbox.y.toFixed(1)}`;
+    const key = annotationKey(annotation);
     this._bubbles.get(key)?.el.remove();
     const bubble = this._createBubble(annotation, img);
     document.body.appendChild(bubble);
@@ -811,7 +813,7 @@ class FixedOverlayLayer {
   _createBubble(ann, img) {
     const b = document.createElement('div');
     b.className      = 'wt-translation-bubble wt-fixed-bubble';
-    b.dataset.annKey = `${ann.imageHash}::${ann.bbox.x.toFixed(1)}::${ann.bbox.y.toFixed(1)}`;
+    b.dataset.annKey = annotationKey(ann);
     b.dataset.bboxX  = ann.bbox.x; b.dataset.bboxY = ann.bbox.y;
     b.dataset.bboxW  = ann.bbox.w; b.dataset.bboxH = ann.bbox.h;
     b.style.position  = 'absolute';
@@ -1839,8 +1841,19 @@ function minAreaRectAngle(contourPoints) {
 }
 
 /** Post-OCR tier rules (skew already checked, OCR already ran) — see classifyDifficulty for the full flow and rule order/rationale. */
+function translationRoute(settings, tier) {
+  if (settings['wt:translate-provider'] !== 'byok') return 'machine';
+  return settings['wt:byok-mode'] === 'smart' && !['hard', 'vision'].includes(tier) ? 'machine' : 'llm';
+}
+function shouldBatchTranslation(settings, tier) {
+  return translationRoute(settings, tier) === 'llm' && tier !== 'vision';
+}
+
 function _classifyPostOcr(text, confidence, skewAngle) {
+  text = text || '';
   const base = { skewAngle, ocrConfidence: confidence, text };
+  const foldedSkew = Math.min(Math.abs(skewAngle || 0) % 90, 90 - Math.abs(skewAngle || 0) % 90);
+  if (foldedSkew > DIFFICULTY_SKEW_ANGLE_THRESHOLD_DEG) return { ...base, tier: DIFFICULTY_TIERS.VISION, reason: 'high-skew-angle' };
 
   // confidence is null when the OCR provider didn't report one (e.g.
   // OCR.space) — `null < DIFFICULTY_LOW_CONFIDENCE_THRESHOLD` would otherwise
@@ -2250,7 +2263,14 @@ class JobManager {
       const proceed = await this._confirmOverlap(screenPos);
       if (!proceed) return null;
     }
+    let snapshot = null;
+    if (source === 'onnx-detect' && (imageEl.tagName === 'DIV' || (imageEl.currentSrc || '').startsWith('blob:'))) {
+      try { snapshot = _cropCanvas(imageEl, bbox); } catch { /* worker URL fallback remains available */ }
+    }
     const job = {
+      _snapshotDataUrl: snapshot,
+      imageSource: imageEl.currentSrc || imageEl.src,
+      imageHashPromise: hashImage(imageEl).catch(() => null),
       id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       bbox, imageEl, imageIndex, clips, existingAnnKey,
       skewAngle, // difficulty-classifier signal from auto-detect; null for manual drag-select (no flood-fill contour to measure) — see runOcr's shadow-mode classification call
@@ -2281,9 +2301,10 @@ class JobManager {
 
   retry(jobId) {
     const job = this.jobs.get(jobId);
-    if (!job) return;
+    if (!job || job.status !== 'error' || this._active.has(jobId)) return;
     job.status = 'queued';
     job.errorMessage = '';
+    job.imageHashPromise = hashImage(job.imageEl).catch(() => null);
     job.cancelled = false;
     this._onStatusChange(job);
     this._queue.push(job.id);
@@ -2309,10 +2330,14 @@ class JobManager {
     try {
       job.status = 'ocr';
       this._onStatusChange(job);
-      const ocrText = await this._runExclusiveOcr(() => this._runOcr(job));
+      const ocrText = await this._runExclusiveOcr(() => {
+        if (job.cancelled) return '';
+        if (job.imageSource && (job.imageEl.currentSrc || job.imageEl.src) !== job.imageSource && !job._snapshotDataUrl) throw new Error('Panel changed while queued; select the region again');
+        return this._runOcr(job);
+      });
       if (job.cancelled) return;
       job.originalText = ocrText || '';
-      if (!ocrText) {
+      if (!ocrText && !job._allowVision) {
         job.status = 'error';
         job.errorMessage = 'No text found in this region';
         this._onStatusChange(job);
@@ -2324,20 +2349,16 @@ class JobManager {
       this._onStatusChange(job);
       const translated = await this._runTranslate(job);
       if (job.cancelled) return;
-      job.translatedText = translated || ocrText;
+      if (!translated?.trim()) throw new Error('Translation returned no text');
+      job.translatedText = translated;
       job.status = 'done';
       await this._onDone(job);
       this.jobs.delete(job.id); // done jobs become regular annotations, no longer tracked as jobs
     } catch (err) {
       if (job.cancelled) return;
-      // Unattended ONNX auto-detect jobs fail silently (e.g. Lezhin's
-      // "Panel not loaded" on virtual-scrolled panels) — error pills are
-      // only meaningful for actions the user initiated.
-      if (job.source === 'onnx-detect') {
-        console.log('[WebtoonTranslate] auto-detect job dropped:', err?.message || err);
-        this.cancel(job.id);
-        return;
-      }
+      // Failed regions stay visible and retryable; never persist source text as a translation.
+      job._ocrDataUrl = null;
+      job._snapshotDataUrl = null;
       job.status = 'error';
       job.errorMessage = err?.message || String(err);
       this._onStatusChange(job);
@@ -2940,7 +2961,7 @@ class OverlayRenderer {
 
   _annKey(ann) {
     // Use :: separator so sha256: prefix in imageHash doesn't cause split confusion
-    return `${ann.imageHash}::${ann.bbox.x.toFixed(1)}::${ann.bbox.y.toFixed(1)}`;
+    return annotationKey(ann);
   }
 }
 
@@ -3046,14 +3067,14 @@ class SidePanel {
       for (const ann of anns) {
         const row = document.createElement('div');
         row.className = 'wt-sp-row';
-        const key = `${ann.imageHash}::${ann.bbox.x.toFixed(1)}::${ann.bbox.y.toFixed(1)}`;
+        const key = annotationKey(ann);
         row.dataset.annKey = key;
 
         // Read-only list — no inline edit/delete here; use the overlay's own
         // bubble toolbar (click a bubble on the page) for that.
         row.innerHTML = `
-          <div class="wt-sp-row-text">${ann.translatedText}</div>
-          ${ann.originalText ? `<div class="wt-sp-row-orig">${ann.originalText}</div>` : ''}`;
+          <div class="wt-sp-row-text">${escapeHtml(ann.translatedText)}</div>
+          ${ann.originalText ? `<div class="wt-sp-row-orig">${escapeHtml(ann.originalText)}</div>` : ''}`;
 
         row.addEventListener('click', () => {
           const img    = this._images[imgIdx];
@@ -3085,6 +3106,7 @@ const PANEL_W = 280;
 
 
 /** Scroll el's nearest scrollable ancestor (or the window) by delta px */
+
 function scrollAncestorBy(el, delta) {
   let p = el.parentElement;
   while (p && p !== document.body) {
@@ -3098,6 +3120,13 @@ function scrollAncestorBy(el, delta) {
   window.scrollBy({ top: delta, behavior: 'smooth' });
 }
 // __DEV_TOOLS_BLOCK_END__
+
+function chapterScrollRoot(images) {
+  for (let node = images[0]?.parentElement; node && node !== document.body; node = node.parentElement) {
+    if (node.scrollHeight > node.clientHeight + 2 && /auto|scroll/.test(getComputedStyle(node).overflowY)) return node;
+  }
+  return document.scrollingElement || document.documentElement;
+}
 
 // ── StorageBar ────────────────────────────────────────────────────────────────
 
@@ -3238,16 +3267,22 @@ function formatLlmBatchPrompt(storyContext, texts, targetLang) {
 
 // Parses formatLlmBatchPrompt's expected "N. translated text" response
 // format back into an array aligned with the original input order. Any
-// line that doesn't match (or is missing) is left as '' — the caller falls
-// back to the original OCR text for those slots.
+// Continuation lines belong to their numbered item. Missing/duplicate items
+// reject the response so the caller retries individual translations.
 function parseNumberedBatchResponse(raw, count) {
   const out = new Array(count).fill('');
+  let current = -1;
+  const seen = new Set();
   for (const line of String(raw || '').split('\n')) {
     const m = line.trim().match(/^(\d+)[.)]\s*(.*)$/);
-    if (!m) continue;
-    const idx = parseInt(m[1], 10) - 1;
-    if (idx >= 0 && idx < count) out[idx] = m[2];
+    if (m) {
+      current = Number(m[1]) - 1;
+      if (current < 0 || current >= count || seen.has(current)) throw new Error('Invalid or duplicate batch item');
+      seen.add(current);
+      out[current] = m[2];
+    } else if (line.trim() && current >= 0) out[current] += '\n' + line.trim();
   }
+  if (out.some(text => !text.trim())) throw new Error('Provider returned an incomplete batch');
   return out;
 }
 
@@ -3257,10 +3292,10 @@ function parseNumberedBatchResponse(raw, count) {
 // back to translating every single line individually, which is far slower
 // than the batching was supposed to avoid. Retries a transient-looking
 // failure a couple of times with backoff before giving up.
-async function callLlmWithRetry(llmAdapter, apiKey, model, prompt, retries = 3) {
+async function callLlmWithRetry(llmAdapter, model, prompt, retries = 3) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await llmAdapter.callApi(apiKey, model, prompt);
+      return await llmAdapter.callApi(null, model, prompt); // key supplied by the background worker
     } catch (err) {
       const transient = /\b(429|5\d\d)\b|high demand|overloaded|rate.?limit|timeout/i.test(String(err?.message || err));
       if (!transient || attempt >= retries) throw err;
@@ -3275,7 +3310,7 @@ async function callLlmWithRetry(llmAdapter, apiKey, model, prompt, retries = 3) 
 // only affects its own ~CHUNK lines instead of the whole chapter. A chunk
 // that fails even after retrying falls back to translating just its own
 // lines individually (also in parallel), not the entire batch.
-async function llmTranslateBatch(llmAdapter, apiKey, model, texts, targetLang, storyCtx) {
+async function llmTranslateBatch(llmAdapter, model, texts, targetLang, storyCtx) {
   const CHUNK = 20; // matches BATCH_FLUSH_SIZE in bootForPage — see the comment there
   const chunks = [];
   for (let start = 0; start < texts.length; start += CHUNK) chunks.push(texts.slice(start, start + CHUNK));
@@ -3283,11 +3318,11 @@ async function llmTranslateBatch(llmAdapter, apiKey, model, texts, targetLang, s
   const results = await Promise.all(chunks.map(async (chunk) => {
     const prompt = formatLlmBatchPrompt(storyCtx ?? null, chunk, targetLang);
     try {
-      const raw = await callLlmWithRetry(llmAdapter, apiKey, model, prompt);
+      const raw = await callLlmWithRetry(llmAdapter, model, prompt);
       return parseNumberedBatchResponse(raw, chunk.length);
     } catch (err) {
       console.warn(`[WebtoonTranslate] Batch LLM chunk (${chunk.length} lines) failed after retries, falling back to per-line for just this chunk:`, err?.message || err);
-      return Promise.all(chunk.map(t => autoTranslate(t, { storyCtx, forceLlm: true }).catch(() => '')));
+      return Promise.all(chunk.map(t => autoTranslate(t, { storyCtx, forceLlm: true }).catch(() => null)));
     }
   }));
   return results.flat();
@@ -3310,20 +3345,23 @@ async function llmTranslateBatch(llmAdapter, apiKey, model, texts, targetLang, s
 async function autoTranslateBatch(texts, { storyCtx } = {}) {
   if (!texts.length) return [];
   const s = await chrome.storage.local.get({
+    'wt:allow-network-fallback': false,
     'wt:translate-provider': 'chrome-builtin',
     'wt:translate-lang':     'vi',
-    'wt:byok-key':           '',
+    'wt:byok-configured':    false,
     'wt:byok-provider':      '',
     'wt:byok-model':         '',
   });
   const provider   = s['wt:translate-provider'];
   const targetLang = s['wt:translate-lang'];
 
-  if (provider === 'byok' && s['wt:byok-key'] && s['wt:byok-provider'] && s['wt:byok-model']) {
+  if (provider === 'byok' && (!s['wt:byok-configured'] || !s['wt:byok-provider'] || !s['wt:byok-model'])) throw new Error('BYOK LLM not configured');
+  if (provider === 'byok') {
     const llmAdapter = getLlmAdapter(s['wt:byok-provider']);
     if (llmAdapter) {
       try {
-        return await llmTranslateBatch(llmAdapter, s['wt:byok-key'], s['wt:byok-model'], texts, targetLang, storyCtx);
+        // The key is never read here: the background worker supplies it (see BYOK_CONFIGURED_KEY in worker.js).
+        return await llmTranslateBatch(llmAdapter, s['wt:byok-model'], texts, targetLang, storyCtx);
       } catch (err) {
         console.warn('[WebtoonTranslate] Batch LLM translate failed, falling back to per-line translation:', err?.message || err);
       }
@@ -3477,7 +3515,7 @@ class RidiAdapter {
       if (raw) {
         const json = JSON.parse(raw);
         const book = json?.detail?.book;
-        if (book) {
+        if (book && String(book.b_id || bId) === bId) {
           return { site: SITES.RIDI,
                    titleId:   String(book.series_id || bId),
                    chapterId: String(book.b_id       || bId) };
@@ -3534,7 +3572,7 @@ class RidiAdapter {
     // scroll "works" only because the node happens to already exist by the
     // time some unrelated attribute mutation elsewhere triggers a rescan.
     observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
-    return () => observer.disconnect();
+    return () => { clearTimeout(debounce); observer.disconnect(); };
   }
 }
 
@@ -3542,11 +3580,13 @@ class KakaoAdapter {
   get usesFixedOverlay() { return true; }
 
   detect() {
-    return location.hostname === 'page.kakao.com' && location.pathname.includes('/content/');
+    return location.hostname === 'page.kakao.com' && /\/content\/\d+\/viewer\/\d+/.test(location.pathname);
   }
 
   getChapterMeta() {
-    // 1. Most reliable: og:url meta tag always has the canonical URL
+    const live = location.pathname.match(/\/content\/(\d+)\/viewer\/(\d+)/);
+    if (live) return { site: SITES.KAKAO, titleId: live[1], chapterId: live[2] };
+    // Canonical metadata is only a fallback when the URL cannot identify a chapter.
     //    e.g. https://page.kakao.com/content/69229506/viewer/69312723
     const ogUrl = document.querySelector('meta[property="og:url"]')?.content || location.href;
     const m = ogUrl.match(/\/content\/(\d+)\/viewer\/(\d+)/);
@@ -3623,26 +3663,30 @@ function sendToBackground(message, retries = 3) {
       reject(new Error('Extension context invalidated — reload the page.'));
       return;
     }
+    const deadline = setTimeout(() => reject(new Error('Background operation timed out')), 180000);
+    const finish = value => { clearTimeout(deadline); resolve(value); };
+    const fail = error => { clearTimeout(deadline); reject(error); };
     const attempt = (remaining) => {
       try {
         chrome.runtime.sendMessage(message, (response) => {
           if (chrome.runtime.lastError) {
             const msg = chrome.runtime.lastError.message || '';
             if (msg.includes('context invalidated')) {
-              reject(new Error('Extension reloaded — please reload this tab.'));
+              fail(new Error('Extension reloaded — please reload this tab.'));
               return;
             }
             if (remaining > 0) {
               setTimeout(() => attempt(remaining - 1), 200);
             } else {
-              reject(new Error(msg));
+              fail(new Error(msg));
             }
             return;
           }
-          resolve(response);
+          if (response?.ok === false) { fail(new Error(response.error || 'Background operation failed')); return; }
+          finish(response);
         });
       } catch (e) {
-        reject(e);
+        fail(e);
       }
     };
     attempt(retries);
@@ -3750,7 +3794,7 @@ async function ocrRegion(img, bbox, applyOcrRefinement = true) {
     payload: { dataUrl, imageUrl, bbox: cropBbox, refineCrop: applyOcrRefinement },
   });
   if (!res?.ok) throw new Error(res?.error || 'OCR failed');
-  return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl };
+  return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl: res.dataUrl || dataUrl };
 }
 
 async function ocrRegionStitched(img, rawBbox, images, applyOcrRefinement = true) {
@@ -3825,7 +3869,7 @@ async function ocrRegionStitched(img, rawBbox, images, applyOcrRefinement = true
   const bgClips = clips.map(({ img: i, x, y, w, h, dispW: dw }) => ({ imageUrl: i.src?.match(/^https?:\/\//) ? i.src : null, bbox: { x, y, w, h }, dispW: dw }));
   const res = await sendToBackground({ type: MSG.OCR_STITCH, payload: { clips: bgClips, refineCrop: applyOcrRefinement } });
   if (!res?.ok) throw new Error(res?.error || 'OCR stitch failed');
-  return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl: null };
+  return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl: res.dataUrl || null };
 }
 
 async function ocrClips(clips, applyOcrRefinement = true) {
@@ -3851,13 +3895,13 @@ async function ocrClips(clips, applyOcrRefinement = true) {
       payload: { dataUrl: clipsDataUrl, imageUrl: null, bbox: { x: 0, y: 0, w: 100, h: 100 }, refineCrop: applyOcrRefinement },
     });
     if (!res?.ok) throw new Error(res?.error || 'OCR failed');
-    return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl: clipsDataUrl };
+    return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl: res.dataUrl || clipsDataUrl };
   }
   // Cross-origin: background fetch+stitch
   const bgClips = items.map(({ img, x, y, w, h, dispW }) => ({ imageUrl: img.src?.match(/^https?:\/\//) ? img.src : null, bbox: { x, y, w, h }, dispW }));
   const res = await sendToBackground({ type: MSG.OCR_STITCH, payload: { clips: bgClips, refineCrop: applyOcrRefinement } });
   if (!res?.ok) throw new Error(res?.error || 'OCR stitch failed');
-  return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl: null };
+  return { text: res.text, confidence: res.confidence, provider: res.provider, dataUrl: res.dataUrl || null };
 }
 
 // Stitch multiple image clips vertically into one canvas.
@@ -3940,10 +3984,12 @@ async function chromeBuiltinTranslate(text, targetLang) {
 
 // forceLlm: caller (runTranslate) has already decided to use LLM — skip provider check
 async function autoTranslate(text, { job, storyCtx, forceLlm = false, forceGoogle = false } = {}) {
+  if (!text?.trim() || text === '[vision]') throw new Error('No source text; scan the region again');
   const s = await chrome.storage.local.get({
+    'wt:allow-network-fallback': false,
     'wt:translate-provider': 'chrome-builtin',
     'wt:translate-lang':     'vi',
-    'wt:byok-key':           '',
+    'wt:byok-configured':    false,
     'wt:byok-provider':      '',
     'wt:byok-model':         '',
   });
@@ -3954,35 +4000,32 @@ async function autoTranslate(text, { job, storyCtx, forceLlm = false, forceGoogl
   if (provider === 'none') return null;
 
   if (provider === 'byok') {
-    const apiKey = s['wt:byok-key'];
     const provId = s['wt:byok-provider'];
     const model  = s['wt:byok-model'];
-    if (!apiKey || !provId || !model) throw new Error('BYOK LLM not configured — add provider/key/model in Settings');
+    if (!s['wt:byok-configured'] || !provId || !model) throw new Error('BYOK LLM not configured — add provider/key/model in Settings');
     const llmAdapter = getLlmAdapter(provId);
     if (!llmAdapter) throw new Error(`Unknown BYOK provider: ${provId}`);
     if (job) { job._translateProvider = 'byok'; }
     const prompt = formatLlmPrompt(storyCtx ?? null, text, targetLang);
-    return llmAdapter.callApi(apiKey, model, prompt);
+    return llmAdapter.callApi(null, model, prompt); // key supplied by the background worker
   }
 
   if (provider === 'chrome-builtin') {
     try {
       const translated = await chromeBuiltinTranslate(text, targetLang);
-      if (translated) return translated;
+      if (!translated?.trim()) throw new Error('On-device translator returned no text');
+      return translated;
     } catch (err) {
       // Unsupported browser, unsupported language pair, or a genuine API
       // failure — fall back to Google rather than erroring out every bubble,
       // same philosophy as the BYOK LLM-failure fallback below.
+      if (!s['wt:allow-network-fallback']) throw new Error(`On-device translation failed: ${err.message}. Enable network fallback in Settings to use Google.`);
       console.warn('[WebtoonTranslate] Chrome built-in Translator failed, falling back to Google:', err?.message || err);
     }
   }
 
-  // Google Translate (unofficial free endpoint)
-  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = await res.json();
-  return data[0].map(s => s[0]).join('');
+  const response = await sendToBackground({ type: 'TRANSLATE_TEXT', payload: { text, targetLang } });
+  return response.text;
 }
 
 /**
@@ -3999,20 +4042,19 @@ async function autoTranslate(text, { job, storyCtx, forceLlm = false, forceGoogl
  */
 async function callByokLlm(prompt) {
   const s = await chrome.storage.local.get({
-    'wt:byok-key':      '',
-    'wt:byok-provider': '',
-    'wt:byok-model':    '',
+    'wt:byok-configured': false,
+    'wt:byok-provider':   '',
+    'wt:byok-model':      '',
   });
-  const apiKey     = s['wt:byok-key'];
   const providerId = s['wt:byok-provider'];
   const model      = s['wt:byok-model'];
-  if (!apiKey) throw new Error('No BYOK API key set — add one in Settings');
+  if (!s['wt:byok-configured']) throw new Error('No BYOK API key set — add one in Settings');
   if (!providerId) throw new Error('No provider selected — pick one in Settings');
   if (!model) throw new Error('No model set — add one in Settings');
 
   const adapter = getLlmAdapter(providerId);
   if (!adapter) throw new Error(`Unknown provider "${providerId}" — pick one from the Settings dropdown`);
-  return adapter.callApi(apiKey, model, prompt);
+  return adapter.callApi(null, model, prompt); // key supplied by the background worker
 }
 
 // Convert a dataUrl to grayscale with reduced color depth before sending to
@@ -4049,18 +4091,17 @@ function preprocessImageForVision(dataUrl, levels = 8) {
 async function visionOcrTranslate(dataUrl, storyCtx = null) {
   const s = await chrome.storage.local.get({
     'wt:translate-provider': 'chrome-builtin',
-    'wt:byok-key':           '',
+    'wt:byok-configured':    false,
     'wt:byok-provider':      '',
     'wt:byok-model':         '',
     'wt:translate-lang':     'vi',
   });
   // Only activate when user has explicitly chosen BYOK as their translation provider
   if (s['wt:translate-provider'] !== 'byok') return null;
-  const apiKey  = s['wt:byok-key'];
   const provId  = s['wt:byok-provider'];
   const model   = s['wt:byok-model'];
   const lang    = s['wt:translate-lang'];
-  if (!apiKey || !provId || !model) return null;
+  if (!s['wt:byok-configured'] || !provId || !model) return null;
 
   const adapter = getLlmAdapter(provId);
   if (!adapter) return null;
@@ -4078,7 +4119,7 @@ async function visionOcrTranslate(dataUrl, storyCtx = null) {
   const prompt    = `${ctxPrefix}This is a speech bubble from a Korean webtoon. Read the Korean text in the image and translate it directly into ${langName}. Output ONLY the translated text — no alternatives, no explanation, no original text.`;
 
   try {
-    return await adapter.callVisionApi(apiKey, model, base64, mime, prompt);
+    return await adapter.callVisionApi(null, model, base64, mime, prompt); // key supplied by the background worker
   } catch (err) {
     console.warn('[WebtoonTranslate] Vision LLM fallback failed:', err.message);
     return null;
@@ -4324,20 +4365,16 @@ class BomtoonAdapter {
 
   watchNewImages(callback) {
     const root = document.body;
-    let seenCount = 0;
     let debounce = null;
     const observer = new MutationObserver(() => {
       clearTimeout(debounce);
       debounce = setTimeout(() => {
         const panels = this.getImages();
-        if (panels.length !== seenCount) {
-          seenCount = panels.length;
-          callback(panels);
-        }
+        callback(panels);
       }, 300);
     });
     observer.observe(root, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    return () => { clearTimeout(debounce); observer.disconnect(); };
   }
 }
 
@@ -4358,7 +4395,7 @@ class LezhinAdapter {
   getImages() {
     const panels = [...document.querySelectorAll('div[data-cut-index]')];
     panels.forEach((el, i) => {
-      if (!el.src) el.src = `lezhin-panel-${i}`;
+      if (!el.src) el.src = `lezhin-panel-${el.dataset.cutIndex ?? i}`;
       if (!Object.getOwnPropertyDescriptor(el, '_ocrCanvas')) {
         Object.defineProperty(el, '_ocrCanvas', {
           get() {
@@ -4374,20 +4411,16 @@ class LezhinAdapter {
   }
 
   watchNewImages(callback) {
-    let seenCount = 0;
     let debounce = null;
     const observer = new MutationObserver(() => {
       clearTimeout(debounce);
       debounce = setTimeout(() => {
         const panels = this.getImages();
-        if (panels.length !== seenCount) {
-          seenCount = panels.length;
-          callback(panels);
-        }
+        callback(panels);
       }, 300);
     });
     observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    return () => { clearTimeout(debounce); observer.disconnect(); };
   }
 }
 
@@ -4420,7 +4453,7 @@ class QtoonAdapter {
       }, 150);
     });
     observer.observe(root, { subtree: true, attributes: true, attributeFilter: ['src', 'class'] });
-    return () => observer.disconnect();
+    return () => { clearTimeout(debounce); observer.disconnect(); };
   }
 }
 
@@ -4481,6 +4514,12 @@ function bootForPage() {
   if (!adapter) { console.log('[WebtoonTranslate] No adapter:', location.href); return; }
 
   const meta = adapter.getChapterMeta();
+  const pageUrl = location.href;
+  const bootDisposers = [];
+  function listen(target, type, handler, options) {
+    target.addEventListener(type, handler, options);
+    bootDisposers.push(() => target.removeEventListener(type, handler, options));
+  }
   console.log('[WebtoonTranslate] Active:', meta);
 
   // Load global display settings (opacity, font) and apply before any bubbles render
@@ -4490,25 +4529,29 @@ function bootForPage() {
     if (_globalBubbleFont) loadGoogleFont(_globalBubbleFont);
   });
   // Re-apply when changed from the Settings page while this tab is open
-  chrome.storage.onChanged.addListener((changes) => {
+  const onAppearanceChanged = (changes, area) => {
+    if (area !== 'local' || (!changes['wt:bubble-bg-opacity'] && !changes['wt:bubble-font'])) return;
     if (changes['wt:bubble-bg-opacity']) {
       _globalBubbleOpacity = changes['wt:bubble-bg-opacity'].newValue;
       document.querySelectorAll('.wt-bubble-text').forEach(span => {
         if (span.style.background !== 'transparent') {
-          const hex = span.style.background.match(/#[0-9a-f]{6}/i)?.[0] || '#ffffff';
-          span.style.background = hexToRgba(hex, _globalBubbleOpacity);
+          const rgb = span.style.background.match(/rgba?\(([^)]+)\)/);
+          if (rgb) span.style.background = `rgba(${rgb[1].split(',').slice(0, 3).join(',')}, ${_globalBubbleOpacity})`;
         }
       });
     }
     if (changes['wt:bubble-font']) {
-      _globalBubbleFont = changes['wt:bubble-font'] || '';
+      _globalBubbleFont = changes['wt:bubble-font'].newValue || '';
       if (_globalBubbleFont) loadGoogleFont(_globalBubbleFont);
       const font = _globalBubbleFont ? `'${_globalBubbleFont}', system-ui, sans-serif` : '';
       document.querySelectorAll('.wt-translation-bubble').forEach(b => {
         if (!b.dataset.customFont) b.style.fontFamily = font;
       });
     }
-  });
+    if (!disposed) loadAndRender().catch(err => { if (!disposed) showToast(err.message, '#ef4444'); });
+  };
+  chrome.storage.onChanged.addListener(onAppearanceChanged);
+  bootDisposers.push(() => chrome.storage.onChanged.removeListener(onAppearanceChanged));
 
   const renderer    = new OverlayRenderer({ onReload: retranslateAnnotation });
   const isKakao     = adapter.usesFixedOverlay === true;
@@ -4518,7 +4561,7 @@ function bootForPage() {
 
   const panel    = __DEV_TOOLS__ ? new SidePanel({
     onJump: (ann, img) => {
-      const key = `${ann.imageHash}::${ann.bbox.x.toFixed(1)}::${ann.bbox.y.toFixed(1)}`;
+      const key = annotationKey(ann);
       // Search document-wide since wrapper may be nested differently per site
       const b = document.querySelector(`[data-ann-key="${key}"]`);
       if (b) {
@@ -4533,8 +4576,26 @@ function bootForPage() {
 
   let readScanEnabled = false;
   let images          = [];
+  bubbleDetector.getImages = () => images;
   let annotationCount = 0;
   let disposed        = false;
+  let renderGeneration = 0;
+  let chapterRefreshTimer = null;
+  const onChapterChanged = (changes, area) => {
+    const change = changes[`wt:${meta.site}:${meta.titleId}:${meta.chapterId}`];
+    if (area !== 'local' || !change || disposed) return;
+    const revision = change.newValue?.revision || 0;
+    if (meta.revision != null && revision !== meta.revision) {
+      for (const id of [...jobManager.jobs.keys()]) jobManager.cancel(id);
+      meta.revision = revision;
+    }
+    clearTimeout(chapterRefreshTimer);
+    chapterRefreshTimer = setTimeout(() => {
+      if (!disposed) loadAndRender().then(() => { if (!disposed) updateProgressBar(); }).catch(err => { if (!disposed) showToast(err.message, '#ef4444'); });
+    }, 100);
+  };
+  chrome.storage.onChanged.addListener(onChapterChanged);
+  bootDisposers.push(() => { clearTimeout(chapterRefreshTimer); chrome.storage.onChanged.removeListener(onChapterChanged); });
 
   // Build floating toggle button (Read mode only)
   const toggleBtn = buildToggleButton();
@@ -4565,14 +4626,16 @@ function bootForPage() {
   // ── [DEV] Translation dump button ────────────────────────────────────────
   // Shows story context + all translations sorted by panel/position for
   // testing chapter-wide batch translation. Not shown in production builds.
-  const devBtn = document.createElement('button');
+  let devBtn = null, _devNoteEl = null;
+  // __DEV_TOOLS_BLOCK_START__
+  devBtn = document.createElement('button');
   devBtn.id = 'wt-dev-btn';
   devBtn.title = 'Dev: view all translations';
   devBtn.setAttribute('aria-label', 'Dev translation dump');
   devBtn.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>`;
   document.body.appendChild(devBtn);
 
-  let _devNoteEl = null;
+
 
   async function buildDevNote() {
     const storyCtx = await getStoryContext(adapter, meta.site, meta.titleId).catch(() => null);
@@ -4756,10 +4819,11 @@ function bootForPage() {
         document.removeEventListener('mousedown', outsideClick, true);
       }
     };
-    setTimeout(() => document.addEventListener('mousedown', outsideClick, true), 0);
+    setTimeout(() => listen(document, 'mousedown', outsideClick, true), 0);
   }
 
   devBtn.addEventListener('click', toggleDevNote);
+  // __DEV_TOOLS_BLOCK_END__
 
   // One-time hint (persisted across sessions) explaining click-to-auto-detect,
   // since the overlay cursor alone doesn't make that obvious. Kakao only
@@ -4777,29 +4841,33 @@ function bootForPage() {
 
   // Keyboard shortcuts: T = toggle translations, S = toggle Quick OCR scan
   const keyHandler = (e) => {
-    if (['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.target.isContentEditable || ['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)) return;
     if (e.key === 't' || e.key === 'T') toggleTranslations();
     if (e.key === 's' || e.key === 'S') setReadScan(!readScanEnabled);
   };
-  document.addEventListener('keydown', keyHandler);
+  listen(document, 'keydown', keyHandler);
 
   // ── load & render ──────────────────────────────────────────────────────
 
   async function loadAndRender() {
+    const generation = ++renderGeneration;
     if (disposed) return;
     if (!chrome.runtime?.id) return; // extension reloaded — silently stop
-    const { annotations } = await sendToBackground({ type: MSG.LOAD_TRANSLATIONS, payload: meta });
-    if (disposed) return;
+    const language = (await chrome.storage.local.get({ 'wt:translate-lang': 'vi' }))['wt:translate-lang'];
+    const { annotations, revision } = await sendToBackground({ type: MSG.LOAD_TRANSLATIONS, payload: { ...meta, language } });
+    if (disposed || generation !== renderGeneration) return;
+    meta.revision = revision;
     const raw = annotations || [];
 
     // Dedupe by annKey (imageHash::bboxX::bboxY) — keep most recent
     const seen = new Map();
     for (const ann of raw) {
-      const key = `${ann.imageHash}::${ann.bbox.x.toFixed(1)}::${ann.bbox.y.toFixed(1)}`;
+      const key = annotationKey(ann);
       const existing = seen.get(key);
       if (!existing || new Date(ann.createdAt) >= new Date(existing.createdAt)) seen.set(key, ann);
     }
 
+    if (isKakao) fixedLayer.clearAll();
     // Always sync allAnnotations to deduplicated storage state
     allAnnotations  = [...seen.values()];
     annotationCount = allAnnotations.length;
@@ -4814,6 +4882,7 @@ function bootForPage() {
     const hashToIndex = new Map();
     for (let i = 0; i < images.length; i++) {
       const h = await hashImage(images[i]);
+      if (disposed || generation !== renderGeneration) return;
       hashToIndex.set(h, i);
       const anns = byHash.get(h) || [];
       for (const ann of anns) ann.imageIndex = i; // patch in-memory; storage updated lazily
@@ -4886,7 +4955,8 @@ function bootForPage() {
     if (_loadingBadge) {
       _loadingBadge.style.transition = 'opacity 0.4s';
       _loadingBadge.style.opacity = '0';
-      setTimeout(() => _loadingBadge?.remove(), 420);
+      const badge = _loadingBadge;
+      setTimeout(() => badge.remove(), 420);
       _loadingBadge = null;
     }
   }
@@ -4905,6 +4975,7 @@ function bootForPage() {
       setTimeout(tryGetImages, 600);
     } else {
       loadAndRender().then(() => {
+        if (disposed) return;
         updateProgressBar(); _hideLoadingBadge();
         // Arm ONNX bubble detection only after saved annotations are loaded,
         // so onDetectedBoxes' overlap dedup sees them and doesn't re-OCR
@@ -4912,19 +4983,22 @@ function bootForPage() {
         // wt:auto-detect setting (toggle in the settings page, live-applied
         // via the storage listener below).
         chrome.storage.local.get({ [AUTO_DETECT_KEY]: false }, (res) => {
+          if (disposed) return;
           bubbleDetector.reset();
           if (res[AUTO_DETECT_KEY]) {
             bubbleDetector.onBoxes = onDetectedBoxes;
             bubbleDetector.detect();
           }
         });
-      });
+      }).catch(err => { if (!disposed) { _hideLoadingBadge(); showToast(err.message, '#ef4444'); } });
       checkStorageQuota();
     }
   };
   tryGetImages();
 
   const stopWatching = adapter.watchNewImages(async (newImages) => {
+    if (disposed) return;
+    images = images.filter(img => img.isConnected);
     const added = newImages.filter(img => !images.includes(img));
     // Paged / 2-page viewers (Ridi's flip mode) reuse the SAME <img> nodes and
     // only swap their src on each page turn — no nodes are added, but the panels'
@@ -4933,7 +5007,7 @@ function bootForPage() {
     const contentChanged = newImages.some(
       img => img.__wtRenderedSrc !== undefined && img.__wtRenderedSrc !== img.src
     );
-    if (!added.length && !contentChanged) return;
+    if (!added.length && !contentChanged) { bubbleDetector.detect(); return; }
 
     if (added.length) {
       // Merge then sort by DOM position so imageIndex matches visual scroll order
@@ -4982,7 +5056,7 @@ function bootForPage() {
   const DEFAULT_STYLE = { fontSize: 20, bold: false, italic: false, color: '#1a1a2e', bg: '#ffffff', noBg: false, stroke: false, strokeColor: '#ffffff', strokeWidth: 1, fontFamily: '' };
 
   function annKeyOf(a) {
-    return `${a.imageHash}::${a.bbox.x.toFixed(1)}::${a.bbox.y.toFixed(1)}`;
+    return annotationKey(a);
   }
 
   function _upsertAnnotation(annotation) {
@@ -5008,9 +5082,12 @@ function bootForPage() {
   // Test popover's "Apply to region" button.
   async function applyTranslatedText(annKey, img, newText) {
     const existing = allAnnotations.find(a => annKeyOf(a) === annKey);
-    if (!existing) return;
-    const updated = { ...existing, translatedText: newText };
+    if (!existing || disposed || location.href !== pageUrl) return;
+    const language = (await chrome.storage.local.get({ 'wt:translate-lang': 'vi' }))['wt:translate-lang'];
+    const updated = { ...existing, translatedText: newText, language };
+    if (disposed) return;
     await sendToBackground({ type: MSG.SAVE_TRANSLATIONS, payload: { ...meta, annotations: [updated] } });
+    if (disposed) return;
     _upsertAnnotation(updated);
     if (isKakao) fixedLayer.upsertBubble(img, updated);
     else renderer.upsertBubble(img, updated);
@@ -5025,6 +5102,10 @@ function bootForPage() {
   async function retranslateAnnotation(ann, img, btnEl) {
     if (btnEl) { btnEl.disabled = true; btnEl.classList.add('wt-bubble-reload-spinning'); }
     try {
+      if (ann.usedVision && !ann.originalText) {
+        await createJobFromSelection({ bbox: ann.bbox, imageEl: img, imageIndex: images.indexOf(img), existingAnnKey: annKeyOf(ann) });
+        return;
+      }
       const newText = await autoTranslate(ann.originalText);
       if (newText) await applyTranslatedText(annKeyOf(ann), img, newText);
     } catch (err) {
@@ -5061,6 +5142,7 @@ function bootForPage() {
       document.body.appendChild(badge);
     }
     const active = jobManager.activeCount(), queued = jobManager.queuedCount();
+    if (!disposed && active + queued < 12 && bubbleDetector.onBoxes) bubbleDetector.detect();
     badge.classList.toggle('wt-job-badge-visible', active + queued > 0);
     badge.querySelector('.wt-job-badge-text').textContent =
       queued > 0 ? `${active} translating · ${queued} pending` : `${active} translating`;
@@ -5097,7 +5179,7 @@ function bootForPage() {
   // seconds) that it fell noticeably behind serialized OCR's pace,
   // building up a backlog; smaller/more-frequent requests pipeline with
   // ongoing OCR better and shrink the final chunk's tail latency.
-  const BATCH_FLUSH_SIZE  = 20; // matches llmTranslateBatch's own per-request chunk size
+  const BATCH_FLUSH_SIZE  = 4; // matches llmTranslateBatch's own per-request chunk size
   // Progress accounting for the overlay's OCR-phase percentage: every job
   // onDetectedBoxes actually creates during a batch run increments this;
   // "done" is inferred as (total - jobManager.jobs.size) since the job map
@@ -5128,26 +5210,21 @@ function bootForPage() {
       const storyCtx = await getStoryContext(adapter, meta.site, meta.titleId).catch(() => null);
       const texts     = items.map(it => it.job.originalText);
       const translated = await autoTranslateBatch(texts, { storyCtx });
-      items.forEach((it, i) => it.resolve(translated[i] || it.job.originalText));
+      items.forEach((it, i) => {
+        if (translated[i]?.trim()) it.resolve(translated[i]);
+        else it.reject(new Error('Translation failed for this region'));
+      });
     } catch (err) {
-      // autoTranslateBatch already retries and falls back to per-line
-      // translation internally (see llmTranslateBatch) — reaching here
-      // means the whole group failed completely. Rejecting used to cancel
-      // every job in the group silently (JobManager._process's catch
-      // treats a rejected translate on an onnx-detect job as "drop it, no
-      // error shown" — see there): a whole chunk's worth of bubbles would
-      // just vanish with zero indication why. Resolve with each job's own
-      // original (untranslated) text instead, same fallback already used
-      // on the success path above — the bubble still gets an overlay (in
-      // Korean) that the user can see and manually re-translate, instead
-      // of disappearing outright.
-      console.warn(`[WebtoonTranslate] Batch translate group of ${items.length} failed entirely, showing original text for these bubbles:`, err?.message || err);
-      items.forEach(it => it.resolve(it.job.originalText));
+      console.warn('[WebtoonTranslate] Batch translation failed:', err?.message || err);
+      items.forEach(it => it.reject(err));
     }
   }
 
   const jobManager = new JobManager({
     runOcr:        async (job) => {
+      if (disposed || job.cancelled) throw new Error('OCR cancelled');
+      job.language = (await chrome.storage.local.get({ 'wt:translate-lang': 'vi' }))['wt:translate-lang'];
+      job.revision = meta.revision ?? 0;
       // Suite C (E2E) stage marks — M2 (detect-done, i.e. this job's box was
       // found and it's now dispatched to OCR) through M6 (render-done) below.
       // Plain performance.mark()/measure(), always on (not __BENCH_MODE__-
@@ -5171,15 +5248,12 @@ function bootForPage() {
       // past its text) — a manual drag-select or hand-resized bbox is
       // already exactly what the user wants, so it's sent to OCR unmodified.
       const applyOcrRefinement = job.source === 'auto';
-      const { text, confidence, provider, dataUrl } = job.clips
+      const { text, confidence, provider, dataUrl } = job._snapshotDataUrl
+        ? await sendToBackground({ type: MSG.OCR_REGION, payload: { dataUrl: job._snapshotDataUrl, refineCrop: false } })
+        : job.clips
         ? await ocrClips(job.clips, applyOcrRefinement)
         : await ocrRegionStitched(job.imageEl, job.bbox, images, applyOcrRefinement);
-      // Shadow-mode difficulty classification: logs [DifficultyClassifier] for
-      // every real region so thresholds can be tuned against actual
-      // screenshots, WITHOUT changing what OCR/translation actually does yet
-      // (no pipeline routing exists — see extension/content/bundle.js's
-      // Difficulty Classifier section). Tesseract confidence is 0-100;
-      // the classifier's thresholds are 0-1.
+      // Normalize engine confidence before applying the shared routing rules.
       const confNorm = typeof confidence === 'number' ? confidence / 100 : null;
       const difficulty = _classifyPostOcr(text, confNorm, job.skewAngle ?? 0);
       console.log(`[DifficultyClassifier] tier=${difficulty.tier} reason=${difficulty.reason} skew=${difficulty.skewAngle?.toFixed(1)} conf=${confNorm?.toFixed(2)} text="${text?.slice(0, 40)}"`);
@@ -5187,6 +5261,10 @@ function bootForPage() {
       job._ocrConfidence  = confidence;
       job._difficultyTier = difficulty.tier;
       job._ocrDataUrl     = dataUrl ?? null; // retained for vision-tier re-OCR via LLM
+
+      const visionSettings = await chrome.storage.local.get({ 'wt:translate-provider': 'chrome-builtin', 'wt:byok-configured': false, 'wt:byok-model': '', 'wt:byok-provider': '' });
+      job._allowVision = difficulty.tier === DIFFICULTY_TIERS.VISION && !!dataUrl &&
+        visionSettings['wt:translate-provider'] === 'byok' && !!visionSettings['wt:byok-configured'] && !!visionSettings['wt:byok-model'] && !!visionSettings['wt:byok-provider'];
 
       // Quality gate for unattended ONNX auto-detect jobs only: a detector
       // false positive (box over art) or stylised SFX OCRs to garbage — e.g.
@@ -5196,16 +5274,9 @@ function bootForPage() {
         const trimmed   = (text || '').trim();
         const hasHangul = /[가-힣ㄱ-ㆎ]/.test(trimmed);
         const confOk    = typeof confidence !== 'number' || confidence >= 55;
-        if (!trimmed || !hasHangul || !confOk) {
+        if ((!trimmed || !hasHangul || !confOk) && !job._allowVision) {
           console.log(`[WebtoonTranslate] auto-detect region dropped (conf=${confidence ?? '?'}, text="${trimmed.slice(0, 30)}")`);
-          // The OCR_REGION round-trip above already recorded this call into
-          // the Settings confidence stats (worker.js's single choke point,
-          // before this gate ever runs) — reverse that entry now that it's
-          // known to be a discarded false positive, so garbage auto-detect
-          // crops don't permanently drag down the displayed average.
-          if (provider) {
-            chrome.runtime.sendMessage({ type: MSG.DISCARD_OCR_STAT, payload: { provider, confidence } }, () => void chrome.runtime.lastError);
-          }
+          // Keep rejected attempts in statistics so confidence is not biased upward.
           jobManager.cancel(job.id);
           performance.mark(`wt:ocr-done:${job.id}`); // cancelled here, but the OCR call itself did complete
           return '';
@@ -5225,19 +5296,16 @@ function bootForPage() {
       // finish OCR, not real translate latency (marking it here used to
       // make the batch-run time-breakdown log wildly overstate translate
       // time).
-      if (_batchTranslateMode) {
+
+      performance.mark(`wt:translate-start:${job.id}`); // M4≈M5-start: no adapter in llm-adapters.js streams, so there is no distinct "first token" — see Phase 4 discussion
+      if (disposed || job.cancelled) throw new Error('Translation cancelled');
+      const s = await chrome.storage.local.get({ 'wt:translate-provider': 'chrome-builtin', 'wt:byok-mode': 'always', 'wt:allow-network-fallback': false });
+      const prov     = s['wt:translate-provider'];
+      // In smart mode, only route hard/vision tier to LLM; easy/medium use Google.
+      const useLlm = translationRoute(s, job._difficultyTier) === 'llm';
+      if (_batchTranslateMode && shouldBatchTranslation(s, job._difficultyTier) && job.originalText) {
         return _markTranslateDone(job, await queueBatchTranslate(job));
       }
-      performance.mark(`wt:translate-start:${job.id}`); // M4≈M5-start: no adapter in llm-adapters.js streams, so there is no distinct "first token" — see Phase 4 discussion
-      const s = await chrome.storage.local.get({ 'wt:translate-provider': 'chrome-builtin', 'wt:byok-mode': 'always' });
-      const prov     = s['wt:translate-provider'];
-      const byokMode = s['wt:byok-mode'];
-      // In smart mode, only route hard/vision tier to LLM; easy/medium use Google.
-      const useLlm = prov === 'byok' && (
-        byokMode === 'always' ||
-        job._difficultyTier === DIFFICULTY_TIERS.HARD ||
-        job._difficultyTier === DIFFICULTY_TIERS.VISION
-      );
       if (useLlm) {
         job._translateProvider = 'byok';
         jobOverlayRenderer.render(job); // re-render with "Asking LLM…"
@@ -5249,15 +5317,17 @@ function bootForPage() {
           if (job._difficultyTier === DIFFICULTY_TIERS.VISION && job._ocrDataUrl) {
             result = await visionOcrTranslate(job._ocrDataUrl, storyCtx);
             if (result) {
-              job.originalText = '[vision]'; // mark that OCR came from the vision LLM
+              job._usedVision = true;
             }
           }
           if (!result) result = await autoTranslate(job.originalText, { job, storyCtx, forceLlm: true });
           if (result) return _markTranslateDone(job, result);
         } catch (llmErr) {
           console.warn('[WebtoonTranslate] LLM translate failed, falling back to Google:', llmErr?.message || llmErr);
+          if (!s['wt:allow-network-fallback']) throw llmErr;
           showToast(`LLM error — falling back to Google Translate`, '#f59e0b');
         }
+        if (!s['wt:allow-network-fallback']) throw new Error('LLM returned no translation');
         // Fallback to Google when LLM fails or returns empty — forceGoogle bypasses
         // the stored provider (which is still 'byok') to avoid retrying LLM.
         job._translateProvider = undefined;
@@ -5273,20 +5343,27 @@ function bootForPage() {
     onQueueChange: updateJobBadge,
     onStatusChange: (job) => jobOverlayRenderer.render(job),
     onDone: async (job) => {
-      const imageHash = await hashImage(job.imageEl);
+      if (disposed || job.cancelled || location.href !== pageUrl) return;
+      const imageHash = await job.imageHashPromise;
+      if (!imageHash) throw new Error('Panel identity is unavailable; scan the region again');
       const existing  = job.existingAnnKey ? allAnnotations.find(a => annKeyOf(a) === job.existingAnnKey) : null;
       // Auto color-match only for brand-new translations — resize-triggered
       // re-runs keep whatever style the annotation already has.
       const matched = !existing ? await detectBubbleColors(job.imageEl, job.bbox) : null;
       const style = existing?.style || (matched ? { ...DEFAULT_STYLE, bg: matched.bg, color: matched.color } : DEFAULT_STYLE);
+      if (disposed || job.cancelled) return;
       const annotation = {
+        id: existing?.id || crypto.randomUUID(), status: 'translated', usedVision: !!job._usedVision,
         imageHash, imageIndex: job.imageIndex, bbox: job.bbox,
         originalText: job.originalText === '[vision]' ? '' : job.originalText, translatedText: job.translatedText,
         style,
-        language: existing?.language || 'vi',
+        language: job.language || existing?.language || 'vi',
         createdAt: existing?.createdAt || new Date().toISOString(),
       };
-      await sendToBackground({ type: MSG.SAVE_TRANSLATIONS, payload: { ...meta, annotations: [annotation] } });
+      await sendToBackground({ type: MSG.SAVE_TRANSLATIONS, payload: { ...meta, revision: job.revision, annotations: [annotation] } });
+      if (disposed || job.cancelled) return;
+      job._ocrDataUrl = null;
+      job._snapshotDataUrl = null;
       const newKey = annKeyOf(annotation);
       if (job.existingAnnKey && job.existingAnnKey !== newKey) {
         await sendToBackground({ type: MSG.DELETE_ANNOTATION, payload: { ...meta, annKey: job.existingAnnKey } });
@@ -5295,14 +5372,22 @@ function bootForPage() {
         allAnnotations = allAnnotations.filter(a => annKeyOf(a) !== job.existingAnnKey);
       }
       _upsertAnnotation(annotation);
-      if (isKakao) fixedLayer.upsertBubble(job.imageEl, annotation);
-      else renderer.upsertBubble(job.imageEl, annotation);
+      if ((job.imageEl.currentSrc || job.imageEl.src) === job.imageSource) {
+        if (isKakao) fixedLayer.upsertBubble(job.imageEl, annotation);
+        else renderer.upsertBubble(job.imageEl, annotation);
+      }
       performance.mark(`wt:render-done:${job.id}`); // M6 — the bubble is painted at this point, right above
       jobOverlayRenderer.remove(job.id);
       panel?.update(allAnnotations);
       updateProgressBar();
+      if (!_batchTranslateMode && !__BENCH_MODE__) {
+        for (const stage of ['detect-done', 'ocr-done', 'translate-start', 'translate-done', 'render-done']) performance.clearMarks(`wt:${stage}:${job.id}`);
+      }
     },
   });
+
+  bubbleDetector.onUnavailable = message => { if (!disposed) showToast(message, '#f59e0b', 8000); };
+  bubbleDetector.canSchedule = () => jobManager.activeCount() + jobManager.queuedCount() < 12;
 
   async function createJobFromSelection({ bbox, imageEl, imageIndex, clips, existingAnnKey }) {
     // skewAngle/source (auto-detect only — see BubbleAutoDetector._extractBboxes)
@@ -5422,6 +5507,7 @@ function bootForPage() {
   }
 
   function onDetectedBoxes(absBoxes) {
+    if (disposed || location.href !== pageUrl) return;
     for (const b of mergeNearbyBoxes(absBoxes)) {
       const bw = b.x2 - b.x1, bh = b.y2 - b.y1;
       if (bw < ONNX_MIN_BOX_PX || bh < ONNX_MIN_BOX_PX) continue;
@@ -5502,6 +5588,7 @@ function bootForPage() {
   function onAutoDetectSettingChanged(changes, area) {
     if (area !== 'local' || !(AUTO_DETECT_KEY in changes)) return;
     if (changes[AUTO_DETECT_KEY].newValue) {
+      bubbleDetector.reset();
       bubbleDetector.onBoxes = onDetectedBoxes;
       bubbleDetector.detect();
     } else {
@@ -5592,7 +5679,8 @@ function bootForPage() {
       if (!newText || newText === currentText) return;
       const existing = allAnnotations.find(a => annKeyOf(a) === annKey);
       if (!existing) return;
-      const updated = { ...existing, translatedText: newText };
+      const language = (await chrome.storage.local.get({ 'wt:translate-lang': 'vi' }))['wt:translate-lang'];
+      const updated = { ...existing, translatedText: newText, language };
       await sendToBackground({ type: MSG.SAVE_TRANSLATIONS, payload: { ...meta, annotations: [updated] } });
       _upsertAnnotation(updated);
       if (isKakao) fixedLayer.upsertBubble(img, updated);
@@ -5656,7 +5744,7 @@ function bootForPage() {
     _peek = null;
   }
 
-  document.addEventListener('pointerdown', (e) => {
+  listen(document, 'pointerdown', (e) => {
     if (e.button !== 0) return;
     if (e.target.closest('.wt-bubble-toolbar, .wt-bubble-edit-textarea, .wt-detect-preview, .wt-resize-handle')) return;
     const bubble = e.target.closest('.wt-translation-bubble');
@@ -5668,10 +5756,10 @@ function bootForPage() {
     }, HOLD_TO_PEEK_DELAY_MS);
     _peek = { bubble, timer, active: false };
   });
-  document.addEventListener('pointerup', endPeek);
-  document.addEventListener('pointercancel', endPeek);
+  listen(document, 'pointerup', endPeek);
+  listen(document, 'pointercancel', endPeek);
 
-  document.addEventListener('click', (e) => {
+  listen(document, 'click', (e) => {
     if (_suppressNextBubbleClick) { _suppressNextBubbleClick = false; return; }
     if (e.target.closest('.wt-bubble-toolbar, .wt-bubble-edit-textarea, .wt-detect-preview')) return;
 
@@ -5746,8 +5834,8 @@ function bootForPage() {
     // applies when BYOK is the selected Translation API with a key saved.
     // Never wired into automatic translation; see LlmTestPopover/callByokLlm.
     (async () => {
-      const s = await chrome.storage.local.get({ 'wt:translate-provider': 'chrome-builtin', 'wt:byok-key': '' });
-      if (s['wt:translate-provider'] !== 'byok' || !s['wt:byok-key']) return;
+      const s = await chrome.storage.local.get({ 'wt:translate-provider': 'chrome-builtin', 'wt:byok-configured': false });
+      if (s['wt:translate-provider'] !== 'byok' || !s['wt:byok-configured']) return;
       if (_activeToolbar?.el !== toolbar) return; // toolbar dismissed/replaced while we awaited
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -5777,8 +5865,8 @@ function bootForPage() {
   // Reposition fixed bubbles/job overlays on scroll (Kakao uses position:absolute relative to page)
   if (isKakao) {
     // capture:true also catches scrolls from inner scroll containers (scroll doesn't bubble)
-    document.addEventListener('scroll', () => { fixedLayer?.repositionAll(); jobOverlayRenderer.repositionAll(); }, { passive: true, capture: true });
-    window.addEventListener('resize', () => { fixedLayer?.repositionAll(); jobOverlayRenderer.repositionAll(); }, { passive: true });
+    listen(document, 'scroll', () => { fixedLayer?.repositionAll(); jobOverlayRenderer.repositionAll(); }, { passive: true, capture: true });
+    listen(window, 'resize', () => { fixedLayer?.repositionAll(); jobOverlayRenderer.repositionAll(); }, { passive: true });
   }
 
   // URL observer is now global (see bottom of file) — handles both
@@ -5787,9 +5875,8 @@ function bootForPage() {
   // ── storage quota check ────────────────────────────────────────────────
 
   async function checkStorageQuota() {
-    if (!navigator.storage?.estimate) return;
     try {
-      const { usage, quota } = await navigator.storage.estimate();
+      const { usage, quota } = await sendToBackground({ type: 'GET_STORAGE_USAGE' });
       showStorageWarning(usage, quota);
     } catch {}
   }
@@ -5812,6 +5899,10 @@ function bootForPage() {
       panel?.update(allAnnotations);
       panel?.toggle();
     }
+    if (message.type === 'DETECTOR_MODEL_CHANGED') {
+      bubbleDetector.reset();
+      if (message.available && bubbleDetector.onBoxes) bubbleDetector.detect();
+    }
     if (message.type === 'TRIGGER_CLEAR')  triggerClear();
     if (message.type === 'TRANSLATE_ALL_PANELS') triggerTranslateAllPanels();
   };
@@ -5821,10 +5912,13 @@ function bootForPage() {
 
   async function triggerClear() {
     const count = allAnnotations.length;
-    if (!count) { showToast('Nothing to clear for this chapter.', '#f59e0b'); return; }
+    if (!count && !jobManager.jobs.size) { showToast('Nothing to clear for this chapter.', '#f59e0b'); return; }
     if (!window.confirm(`Delete all ${count} translation${count !== 1 ? 's' : ''} stored for this chapter on this device? This cannot be undone.`)) return;
     try {
-      await sendToBackground({ type: MSG.CLEAR_CHAPTER, payload: meta });
+      for (const jobId of [...jobManager.jobs.keys()]) jobManager.cancel(jobId);
+      bubbleDetector.reset();
+      const result = await sendToBackground({ type: MSG.CLEAR_CHAPTER, payload: meta });
+      meta.revision = result.revision;
       if (isKakao) fixedLayer.clearAll();
       else renderer.clearAll();
       allAnnotations  = [];
@@ -5895,15 +5989,15 @@ function bootForPage() {
     _batchTranslating = true;
     const runStartedAt = Date.now(); // for the run-stats log (see completion below), independent of the overlay's own display timer
 
+    bubbleDetector.reset();
     const wasArmed = !!bubbleDetector.onBoxes;
     bubbleDetector.onBoxes = onDetectedBoxes;
-    const startY = window.scrollY;
+    const scrollRoot = chapterScrollRoot(images);
+    const startY = scrollRoot.scrollTop;
     const prevMaxConcurrent = MAX_CONCURRENT_JOBS;
-    // High enough that essentially no chapter hits this ceiling — OCR stays
-    // serialized (_runExclusiveOcr) regardless, so this doesn't parallelize
-    // OCR itself, it just stops jobs from being throttled to 3-at-a-time
-    // while parked waiting for the single translate flush at the end.
-    MAX_CONCURRENT_JOBS = 200;
+    // Bound retained crops and network work. Four-item groups leave two slots
+    // available for OCR and vision while a text batch is in flight.
+    MAX_CONCURRENT_JOBS = 6;
     _batchTranslateMode = true;
     _batchJobsTotal = 0;
     _batchJobIds = [];
@@ -5915,7 +6009,7 @@ function bootForPage() {
     // nulling bubbleDetector.onBoxes below.
     let _batchCancelled = false;
     const beforeUnloadGuard = (e) => { e.preventDefault(); e.returnValue = ''; };
-    window.addEventListener('beforeunload', beforeUnloadGuard);
+    listen(window, 'beforeunload', beforeUnloadGuard);
     // Overall progress is 3 weighted stages: scan/scroll (0-30%), OCR
     // (30-90%, real ratio once jobs start getting created), translate
     // (90-100% — a single API call has no meaningful sub-progress).
@@ -5928,7 +6022,7 @@ function bootForPage() {
     setBatchOverlayProgress(0);
 
     try {
-      const step = Math.max(200, Math.round(window.innerHeight * 0.8));
+      const step = Math.max(200, Math.round(scrollRoot.clientHeight * 0.8));
       let y = 0;
       let stableRounds = 0;
       const STABLE_ROUNDS_NEEDED = 4; // ~4 * 700ms of no growth before we believe it
@@ -5936,9 +6030,9 @@ function bootForPage() {
       for (let i = 0; i < MAX_STEPS && stableRounds < STABLE_ROUNDS_NEEDED && !_batchCancelled; i++) {
         if (disposed) return;
         const beforeImageCount = images.length;
-        const maxScroll = Math.max(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) - window.innerHeight);
+        const maxScroll = Math.max(0, scrollRoot.scrollHeight - scrollRoot.clientHeight);
         const targetY = Math.min(y, maxScroll);
-        window.scrollTo(0, targetY);
+        scrollRoot.scrollTo(0, targetY);
         await new Promise(r => setTimeout(r, 400)); // let lazy-loaders + the scroll listener settle
         bubbleDetector.detect();
         setBatchOverlayProgress(maxScroll > 0 ? (targetY / maxScroll) * STAGE_SCAN_PCT : 0);
@@ -6116,14 +6210,17 @@ function bootForPage() {
       } else {
         setBatchOverlayText(WT_I18N.t('batch.done'));
         await new Promise(r => setTimeout(r, 700)); // let the 100% state be visible before the overlay closes
-        showToast(WT_I18N.t('batch.done_toast'));
+        const failures = [...jobManager.jobs.values()].filter(job => job.status === 'error').length + bubbleDetector.failureCount();
+        showToast(failures ? `${failures} region(s) or tiles need retry; chapter is incomplete.` :
+          (!_batchJobsTotal && !allAnnotations.length ? 'No translatable bubbles found. Check model setup or select a region manually.' : WT_I18N.t('batch.done_toast')), failures ? '#f59e0b' : '#22c55e');
       }
     } finally {
-      if (!disposed) window.scrollTo(0, startY);
+      if (!disposed) scrollRoot.scrollTo(0, startY);
       if (!wasArmed) bubbleDetector.onBoxes = null;
       _batchTranslateMode = false;
       MAX_CONCURRENT_JOBS = prevMaxConcurrent;
       _batchTranslating = false;
+      for (const id of _batchJobIds) for (const stage of ['detect-done', 'ocr-done', 'translate-start', 'translate-done', 'render-done']) performance.clearMarks(`wt:${stage}:${id}`);
       window.removeEventListener('beforeunload', beforeUnloadGuard);
       hideBatchOverlay();
     }
@@ -6131,8 +6228,14 @@ function bootForPage() {
 
   bootCleanup = () => {
     disposed = true;
+    bootDisposers.forEach(dispose => dispose());
+    endPeek();
+    _batchPending.splice(0).forEach(item => item.reject(new Error('Chapter closed')));
     stopWatching();
     bubbleDetector.onBoxes = null;
+    bubbleDetector.onUnavailable = null;
+    bubbleDetector.getImages = () => [];
+    bubbleDetector.canSchedule = () => true;
     bubbleDetector.reset();
     chrome.storage.onChanged.removeListener(onAutoDetectSettingChanged);
     chrome.runtime.onMessage.removeListener(onRuntimeMessage);
@@ -6146,7 +6249,7 @@ function bootForPage() {
     llmTestPopover.dismiss();
     toggleBtn.remove();
     scanBtn.remove();
-    devBtn.remove();
+    devBtn?.remove();
     _devNoteEl?.remove(); _devNoteEl = null;
     panel?.hide();
     document.getElementById('wt-progress-bar')?.remove();
@@ -6193,8 +6296,16 @@ chrome.storage.local.get({ 'wt:enabled': true, [OVERLAY_MODE_KEY]: 'overlay' }, 
 // in the settings page in another tab) — affects newly (re)positioned
 // bubbles, not ones already on screen until they're next touched.
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if ('wt:enabled' in changes) {
+    _wtEnabled = !!changes['wt:enabled'].newValue;
+    if (!_wtEnabled) teardown();
+    else if (!bootCleanup) bootForPage();
+  }
+  if ('wt:translate-lang' in changes && _wtEnabled) bootForPage();
   if (area === 'local' && OVERLAY_MODE_KEY in changes) {
     _overlayMode = changes[OVERLAY_MODE_KEY].newValue === 'side-by-side' ? 'side-by-side' : 'overlay';
+    if (_wtEnabled) bootForPage();
   }
 });
 
@@ -6227,11 +6338,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }, 600);
   }
 
-  const _origPush    = history.pushState.bind(history);
-  const _origReplace = history.replaceState.bind(history);
-  history.pushState    = (...a) => { _origPush(...a);    onUrlChange(); };
-  history.replaceState = (...a) => { _origReplace(...a); onUrlChange(); };
+  // Isolated content scripts cannot patch the page's history methods.
+  // A bounded URL check also covers navigation from non-chapter entry pages.
+  setInterval(onUrlChange, 500);
   window.addEventListener('popstate', onUrlChange);
+  window.addEventListener('hashchange', onUrlChange);
+
 })();
 
 } // !__BENCH_MODE__
@@ -6273,13 +6385,19 @@ const bubbleDetector = (() => {
   const _tileQueue      = []; // {img, tileIdx} pairs waiting for a dispatch slot
   const _queuedTileKeys = new Set();
   let _activeTileCount  = 0;
+  let generation = 0;
+  let blockedError = null;
+  const failures = new Map();
+  const retryTimers = new Set();
+  const sourceKey = img => img.currentSrc || img.src || '';
 
   const doneTiles = new Set(); // `${src}#${tileIdx}` — completed (boxes emitted)
   const inFlight  = new Set();
 
   function eligible(img) {
-    return img.currentSrc && img.naturalWidth >= 100 && img.naturalHeight >= 100 &&
-           !img.currentSrc.startsWith('data:');
+    const source = _drawSource(img);
+    return source && sourceKey(img) && (source.naturalWidth || source.width) >= 100 &&
+      (source.naturalHeight || source.height) >= 100 && !sourceKey(img).startsWith('data:');
   }
 
   // Fast path: crop the tile from the already-loaded <img>. Works whenever the
@@ -6293,12 +6411,14 @@ const bubbleDetector = (() => {
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, -y0, rect.width, rect.height);
+    ctx.drawImage(_drawSource(img), 0, -y0, rect.width, rect.height);
     return canvas.toDataURL('image/jpeg', 0.85); // throws if tainted
   }
 
-  async function detectImageTile(img, tileIdx) {
-    const key = `${img.currentSrc}#${tileIdx}`;
+  async function detectImageTile(img, tileIdx, epoch) {
+    const src = sourceKey(img);
+    const key = `${src}#${tileIdx}`;
+    if (epoch !== generation) return;
     if (doneTiles.has(key) || inFlight.has(key)) return;
     inFlight.add(key);
     try {
@@ -6311,12 +6431,12 @@ const bubbleDetector = (() => {
       try {
         payload = { dataUrl: composeTileLocally(img, rect, y0, tileH), tileIndex: key };
       } catch {
-        if (img.currentSrc.startsWith('blob:')) { doneTiles.add(key); return; }
+        if (!/^https?:/.test(src)) throw new Error('Panel pixels are unavailable');
         // Background fetches the original and crops this vertical slice
         // (fractions of displayed height map 1:1 to natural height).
         usedFallback = true;
         payload = {
-          imageUrl: img.currentSrc,
+          imageUrl: src,
           sy: y0 / rect.height,
           sh: tileH / rect.height,
           tileIndex: key,
@@ -6324,8 +6444,10 @@ const bubbleDetector = (() => {
       }
 
       const result = await sendToBackground({ type: MSG.DETECT_BUBBLES, payload });
-      if (result?.error) throw new Error(result.error);
+      if (epoch !== generation || sourceKey(img) !== src || !img.isConnected) return;
+      if (result?.error) throw Object.assign(new Error(result.error), { code: result.errorCode });
       doneTiles.add(key);
+      failures.delete(key);
 
       const boxes = result?.boxes ?? [];
       if (!boxes.length) return;
@@ -6363,19 +6485,34 @@ const bubbleDetector = (() => {
       });
       api.onBoxes?.(absBoxes);
     } catch (err) {
+      if (epoch !== generation) return;
+      if (err.code === 'MODEL_NOT_INSTALLED') {
+        blockedError = err;
+        failures.set('model', 1);
+        _tileQueue.length = 0;
+        _queuedTileKeys.clear();
+        retryTimers.forEach(clearTimeout); retryTimers.clear();
+        api.onUnavailable?.(err.message);
+        return;
+      }
       console.warn('[bubbleDetector] tile', key, 'failed:', err);
-      doneTiles.add(key); // don't retry-loop a permanently failing tile
+      const attempts = (failures.get(key) || 0) + 1;
+      failures.set(key, attempts);
+      if (attempts < 3) {
+        const timer = setTimeout(() => { retryTimers.delete(timer); if (epoch === generation) scheduleTiles(); }, attempts * 1000);
+        retryTimers.add(timer);
+      }
     } finally {
-      inFlight.delete(key);
+      if (epoch === generation) inFlight.delete(key);
     }
   }
 
   function _pumpTileQueue() {
-    while (_activeTileCount < MAX_CONCURRENT_TILES && _tileQueue.length) {
-      const { img, tileIdx, key } = _tileQueue.shift();
+    while (_activeTileCount < MAX_CONCURRENT_TILES && _tileQueue.length && !blockedError && api.canSchedule()) {
+      const { img, tileIdx, key, epoch } = _tileQueue.shift();
       _queuedTileKeys.delete(key);
       _activeTileCount++;
-      detectImageTile(img, tileIdx).finally(() => {
+      detectImageTile(img, tileIdx, epoch).finally(() => {
         _activeTileCount--;
         _pumpTileQueue();
       });
@@ -6383,9 +6520,9 @@ const bubbleDetector = (() => {
   }
 
   function scheduleTiles() {
-    if (!api.onBoxes) return; // armed by bootForPage; dormant otherwise
+    if (!api.onBoxes || blockedError) return; // paused until model installation or reset
     const vpBottom = window.innerHeight + PREFETCH_PX;
-    for (const img of document.querySelectorAll('img')) {
+    for (const img of api.getImages()) {
       if (!eligible(img)) continue;
       const r = img.getBoundingClientRect();
       if (r.bottom <= 0 || r.top >= vpBottom || r.height === 0) continue;
@@ -6395,10 +6532,10 @@ const bubbleDetector = (() => {
       const first = Math.max(0, Math.floor(visTop / STRIDE));
       const last  = Math.max(first, Math.floor(Math.max(0, visBottom - 1) / STRIDE));
       for (let i = first; i <= last; i++) {
-        const key = `${img.currentSrc}#${i}`;
-        if (doneTiles.has(key) || inFlight.has(key) || _queuedTileKeys.has(key)) continue;
+        const key = `${sourceKey(img)}#${i}`;
+        if (doneTiles.has(key) || inFlight.has(key) || _queuedTileKeys.has(key) || (failures.get(key) || 0) >= 3) continue;
         _queuedTileKeys.add(key);
-        _tileQueue.push({ img, tileIdx: i, key });
+        _tileQueue.push({ img, tileIdx: i, key, epoch: generation });
       }
     }
     _pumpTileQueue();
@@ -6415,17 +6552,17 @@ const bubbleDetector = (() => {
   // skip a panel that hadn't finished lazy-loading yet when scrolled past
   // (r.bottom <= 0 drops it from every future call, even once it loads).
   function scheduleAllTiles() {
-    if (!api.onBoxes) return; // armed by bootForPage; dormant otherwise
-    for (const img of document.querySelectorAll('img')) {
+    if (!api.onBoxes || blockedError) return; // paused until model installation or reset
+    for (const img of api.getImages()) {
       if (!eligible(img)) continue;
       const r = img.getBoundingClientRect();
       if (r.height === 0) continue;
       const last = Math.max(0, Math.floor(Math.max(0, r.height - 1) / STRIDE));
       for (let i = 0; i <= last; i++) {
-        const key = `${img.currentSrc}#${i}`;
-        if (doneTiles.has(key) || inFlight.has(key) || _queuedTileKeys.has(key)) continue;
+        const key = `${sourceKey(img)}#${i}`;
+        if (doneTiles.has(key) || inFlight.has(key) || _queuedTileKeys.has(key) || (failures.get(key) || 0) >= 3) continue;
         _queuedTileKeys.add(key);
-        _tileQueue.push({ img, tileIdx: i, key });
+        _tileQueue.push({ img, tileIdx: i, key, epoch: generation });
       }
     }
     _pumpTileQueue();
@@ -6444,10 +6581,14 @@ const bubbleDetector = (() => {
     // Set by bootForPage to receive page-absolute boxes as tiles complete;
     // while null the whole detector (including the scroll listener) is dormant.
     onBoxes: null,
+    onUnavailable: null,
+    getImages: () => [],
+    canSchedule: () => true,
     detect:    scheduleTiles,
     detectAll: scheduleAllTiles,
-    reset()  { doneTiles.clear(); inFlight.clear(); _tileQueue.length = 0; _queuedTileKeys.clear(); },
-    isIdle()  { return _tileQueue.length === 0 && _activeTileCount === 0 && inFlight.size === 0; },
+    reset()  { generation++; blockedError = null; retryTimers.forEach(clearTimeout); retryTimers.clear(); failures.clear(); doneTiles.clear(); inFlight.clear(); _tileQueue.length = 0; _queuedTileKeys.clear(); },
+    failureCount: () => failures.size,
+    isIdle()  { return retryTimers.size === 0 && _tileQueue.length === 0 && _activeTileCount === 0 && inFlight.size === 0; },
   };
   return api;
 })();
@@ -6464,7 +6605,7 @@ if (__BENCH_MODE__) {
   // calls bootForPage() itself once ready, same mechanism/approval as
   // bubbleDetector/OverlayRenderer above, just naming the two functions
   // that actually drive the pipeline instead of its constituent pieces.
-  window.__WT_BENCH__ = { bubbleDetector, OverlayRenderer, bootForPage, teardown };
+  window.__WT_BENCH__ = { bubbleDetector, OverlayRenderer, bootForPage, teardown, JobManager, parseNumberedBatchResponse, _classifyPostOcr, autoTranslate, autoTranslateBatch, translationRoute, shouldBatchTranslation };
   console.info('[WT_BENCH] hooks exposed');
 }
 // __DEV_TOOLS_BLOCK_END__

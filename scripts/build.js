@@ -24,6 +24,11 @@ const STRIPPABLE_EXT = new Set(['.js', '.css', '.html']);
 // Suite A/B/C runners — has zero production footprint: never copied into
 // dist/. Top-level-only check (no nested `bench` dirs exist elsewhere).
 const SKIP_TOP_LEVEL = new Set(['bench']);
+// Legacy prototypes are not runtime dependencies; the threaded runtime is bench-only.
+const SKIP_PATHS = new Set([
+  'content/index.js', 'content/types.js', 'content/adapters', 'content/annotation-engine',
+  'vendor/ort/ort-wasm-simd-threaded.jsep.wasm',
+]);
 
 function rmrf(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
@@ -35,6 +40,7 @@ function copyDir(src, dest, isRoot = true) {
     if (isRoot && SKIP_TOP_LEVEL.has(entry.name)) continue;
     const s = path.join(src, entry.name);
     const d = path.join(dest, entry.name);
+    if (SKIP_PATHS.has(path.relative(SRC_DIR, s).split(path.sep).join('/'))) continue;
     if (entry.isDirectory()) copyDir(s, d, false);
     else fs.copyFileSync(s, d);
   }

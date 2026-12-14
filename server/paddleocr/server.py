@@ -20,13 +20,19 @@ import argparse
 import base64
 import io
 import logging
+import os
+import secrets
 
 import numpy as np
 from flask import Flask, jsonify, request
+from werkzeug.exceptions import RequestEntityTooLarge
 from PIL import Image
 
 log = logging.getLogger('paddleocr-server')
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
+Image.MAX_IMAGE_PIXELS = 16_000_000
+OCR_TOKEN = os.environ.get('WT_OCR_TOKEN', '')
 
 OCR_LANG = 'korean'
 _ocr = None
@@ -51,19 +57,37 @@ def get_ocr():
     return _ocr
 
 
+@app.before_request
+def authorize():
+    origin = request.headers.get('Origin')
+    # CORS alone does not prevent requests from consuming OCR resources.
+    if origin and not origin.startswith('chrome-extension://'):
+        return jsonify(ok=False, error='origin not allowed'), 403
+    if request.method != 'OPTIONS' and OCR_TOKEN:
+        supplied = request.headers.get('Authorization', '')
+        if not secrets.compare_digest(supplied, f'Bearer {OCR_TOKEN}'):
+            return jsonify(ok=False, error='unauthorized'), 401
+
+
 @app.after_request
 def add_cors(resp):
-    # Permissive CORS so the extension can call a non-localhost instance
-    # (localhost is already covered by the extension's host_permissions).
-    resp.headers['Access-Control-Allow-Origin'] = '*'
-    resp.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    origin = request.headers.get('Origin', '')
+    if origin.startswith('chrome-extension://'):
+        resp.headers['Access-Control-Allow-Origin'] = origin
+        resp.headers['Vary'] = 'Origin'
+    resp.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
     resp.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
     return resp
 
 
+@app.errorhandler(413)
+def too_large(_error):
+    return jsonify(ok=False, error='image request exceeds 8 MB'), 413
+
+
 @app.get('/health')
 def health():
-    return jsonify(ok=True, engine='paddleocr', lang=OCR_LANG)
+    return jsonify(ok=True, ready=_ocr is not None, engine='paddleocr', lang=OCR_LANG)
 
 
 def _extract_lines(result_page):
@@ -74,7 +98,11 @@ def _extract_lines(result_page):
     # rec_polys (4-point quads) — derive rects from those in that case.
     boxes = result_page.get('rec_boxes')
     if boxes is None or len(boxes) == 0:
-        polys = result_page.get('rec_polys') or result_page.get('dt_polys') or []
+        polys = result_page.get('rec_polys')
+        if polys is None or len(polys) == 0:
+            polys = result_page.get('dt_polys')
+        if polys is None:
+            polys = []
         boxes = [
             [
                 int(min(p[0] for p in poly)), int(min(p[1] for p in poly)),
@@ -100,14 +128,21 @@ def _extract_lines(result_page):
 def run_ocr():
     if request.method == 'OPTIONS':
         return ('', 204)
+    if request.content_length and request.content_length > app.config['MAX_CONTENT_LENGTH']:
+        return too_large(None)
     try:
         payload = request.get_json(force=True, silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify(ok=False, error='JSON body must be an object'), 400
         b64 = payload.get('image', '')
-        if not b64:
+        if not isinstance(b64, str) or not b64:
             return jsonify(ok=False, error='missing "image" field')
         if b64.startswith('data:'):
             b64 = b64.split(',', 1)[1]
-        img = Image.open(io.BytesIO(base64.b64decode(b64))).convert('RGB')
+        img = Image.open(io.BytesIO(base64.b64decode(b64, validate=True)))
+        if img.width * img.height > Image.MAX_IMAGE_PIXELS:
+            return jsonify(ok=False, error='image exceeds 16 million pixels'), 400
+        img = img.convert('RGB')
         arr = np.array(img)[:, :, ::-1]  # RGB -> BGR (OpenCV convention)
 
         lines = []
@@ -120,6 +155,8 @@ def run_ocr():
         conf = round(sum(l['confidence'] for l in lines) / len(lines), 1) if lines else None
         log.info('OCR %dx%d -> %d line(s), conf=%s', img.width, img.height, len(lines), conf)
         return jsonify(ok=True, text=text, confidence=conf, lines=lines)
+    except RequestEntityTooLarge:
+        return too_large(None)
     except Exception as e:  # noqa: BLE001 — surface anything to the extension
         log.exception('OCR request failed')
         return jsonify(ok=False, error=f'{type(e).__name__}: {e}')
@@ -138,6 +175,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.preload:
         get_ocr()
+    if args.host not in ('127.0.0.1', 'localhost', '::1') and not OCR_TOKEN:
+        parser.error('Set WT_OCR_TOKEN before binding the OCR server to a network interface')
     app.run(host=args.host, port=args.port, threaded=False)
 
 

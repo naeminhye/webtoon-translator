@@ -193,6 +193,9 @@
       <div id="paddleocr-url-row" class="field-block hidden">
         <div class="field-label" data-i18n="settings.ocr.server_url_label">PaddleOCR Server URL</div>
         <input type="text" id="paddleocr-url" class="text-input" placeholder="http://127.0.0.1:8868" autocomplete="off" spellcheck="false" />
+        <button type="button" id="paddleocr-permission-btn" class="btn-ghost">Allow access to this server</button>
+        <label class="field-label" for="paddleocr-token">Server token (optional)</label>
+        <input id="paddleocr-token" type="password" autocomplete="off" placeholder="Matches WT_OCR_TOKEN on your server" />
         <p id="paddleocr-url-saved" class="field-success hidden" data-i18n="settings.ocr.server_url_saved">✓ Server URL saved successfully</p>
         <p class="field-hint" data-i18n="settings.ocr.server_url_hint">Leave empty to use the default. You need to run this server yourself — see the setup guide below.</p>
 
@@ -322,7 +325,7 @@
           <div class="engine-card-inner">
             <div class="engine-card-top-row"><div class="engine-name" data-i18n="settings.tr.chrome_name">Chrome Built-in AI</div></div>
             <div class="engine-badge engine-badge-offline" data-i18n="settings.tr.chrome_badge">Free · Offline · No key needed</div>
-            <p class="engine-detail" data-i18n="settings.tr.chrome_detail">Uses Chrome's on-device Translator API. Fully private and works offline once the language model is downloaded. Desktop Chrome only — unsupported browsers/language pairs fall back to Google Translate automatically.</p>
+            <p class="engine-detail" data-i18n="settings.tr.chrome_detail">Uses Chrome's on-device Translator API. Fully private and works offline once the language model is downloaded. Desktop Chrome only — Google fallback requires enabling network fallback below.</p>
           </div>
         </label>
         <label class="engine-card">
@@ -358,6 +361,11 @@
         </div>
         <p id="chrome-builtin-error" class="field-error hidden"></p>
         <p class="field-hint" data-i18n="settings.tr.chrome_error_hint">Re-checked automatically whenever you change the target language below.</p>
+      </div>
+
+      <div class="field-block">
+        <label><input type="checkbox" id="allow-network-fallback" /> Allow Google Translate when the selected provider fails</label>
+        <p class="field-hint">Off by default. Enabling this sends recognized text to Google if on-device or BYOK translation fails.</p>
       </div>
 
       <!-- BYOK API key + model (shown when Bring Your Own Key selected) -->
