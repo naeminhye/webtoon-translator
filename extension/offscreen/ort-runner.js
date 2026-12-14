@@ -14,22 +14,27 @@ const IOU_THRESH  = 0.45;
 // a packed Chrome-Web-Store extension) first, then a bundled
 // extension/models/comic-text-detector.onnx as a "Load unpacked" dev
 // convenience (gitignored — see extension/models/README.md). Mirrors
-// offscreen/paddle-runner.js's loadModelBytes/PADDLE_CACHE_NAME pattern —
-// keep the cache name/URL in sync with worker.js's COMIC_DETECTOR_* consts.
+// offscreen/paddle-runner.js's loadModelBytes pattern. URL, cache name and
+// pinned SHA-256 come from shared/model-manifest.js.
 // ---------------------------------------------------------------------------
 
-const COMIC_DETECTOR_RELEASE_URL = 'https://github.com/naeminhye/webtoon-translator/releases/download/comic-text-detector-v1/comic-text-detector.onnx';
-const COMIC_DETECTOR_CACHE_NAME  = 'comic-text-detector-models-v1';
+const COMIC_DETECTOR_RELEASE_URL = WT_MODELS.comicDetector.url;
+const COMIC_DETECTOR_CACHE_NAME  = WT_MODELS.comicDetector.cacheName;
 const BUNDLED_MODEL_PATH = 'models/comic-text-detector.onnx';
 
 const NOT_INSTALLED_MSG =
-  'Bubble detector model not installed — open the extension popup, go to ' +
-  'General → Auto-detect bubbles, and click "Download model".';
+  'Bubble detector model not installed — open Settings → General → Bubble Detector Model and click "Download model".';
 
 async function loadModelBytes() {
   const cache  = await caches.open(COMIC_DETECTOR_CACHE_NAME);
   const cached = await cache.match(COMIC_DETECTOR_RELEASE_URL);
-  if (cached) return new Uint8Array(await cached.arrayBuffer());
+  if (cached) {
+    const bytes = await cached.arrayBuffer();
+    if (await WT_sha256Hex(bytes) !== WT_MODELS.comicDetector.sha256) {
+      throw new Error('Cached model failed integrity check; remove and download it again in Settings');
+    }
+    return new Uint8Array(bytes);
+  }
 
   try {
     const res = await fetch(chrome.runtime.getURL(BUNDLED_MODEL_PATH));
@@ -162,14 +167,9 @@ function getSession(forceEp) {
 // mid-.run() on the same WebGPU device.
 self._ortJobQueue ??= Promise.resolve();
 
-// Kick off warm-up immediately when offscreen document loads — chained onto
-// self._ortJobQueue (not called directly) so it can't race a concurrent
-// PaddleOCR session already using the WebGPU device. .catch handles the
-// rejection here (rather than letting it propagate) so a failed warm-up
-// doesn't poison the queue for whatever chains onto it next.
-self._ortJobQueue = self._ortJobQueue
-  .then(() => getSession())
-  .catch(err => console.warn('[ort-runner] warm-up failed:', err));
+// Initialize lazily on the first detection request. Opening the shared offscreen
+// document for Tesseract/PaddleOCR must not require a separate detector model.
+// getSession() still warms the selected session before its first real inference.
 
 // ---------------------------------------------------------------------------
 // Preprocess: dataUrl → Float32Array CHW tensor + letterbox metadata
@@ -352,6 +352,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // script is delivered to ALL extension contexts including this offscreen
   // document, so the background→offscreen leg needs a distinct type (same
   // reason the OCR flow uses OCR_REGION vs OCR_RUN).
+  if (message.type === 'RESET_DETECTOR') {
+    const job = self._ortJobQueue.then(async () => {
+      for (const session of _sessions.values()) { try { await (await session).release?.(); } catch {} }
+      _sessions.clear(); _sessionTiming.clear();
+      return { ok: true };
+    });
+    self._ortJobQueue = job.catch(() => {});
+    job.then(sendResponse).catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
   if (message.type !== 'DETECT_RUN') return false;
   runDetection(message.payload)
     .then(sendResponse)

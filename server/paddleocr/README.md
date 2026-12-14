@@ -54,16 +54,16 @@ startup instead. After that, requests are fast (CPU-only is fine).
 ```bash
 cd server/paddleocr
 docker build -t webtoon-paddleocr .
-docker run --rm -p 8868:8868 webtoon-paddleocr
+docker run --rm -p 127.0.0.1:8868:8868 -e WT_OCR_TOKEN=replace-with-a-long-random-token webtoon-paddleocr
 ```
 
-Models are baked into the image, so the container is ready immediately.
+Models are baked into the image. Enter the same token in Settings → OCR Engine → Server token, then click Allow access to this server. Set `WT_OCR_TOKEN` before starting the server whenever binding beyond localhost; network binding without a token is rejected. Use HTTPS for remote servers so crops and tokens are protected in transit.
 
 ## Sanity test
 
 ```bash
 curl -s http://127.0.0.1:8868/health
-# {"engine":"paddleocr","lang":"korean","ok":true}
+# {"engine":"paddleocr","lang":"korean","ok":true,"ready":false}
 
 curl -s -X POST http://127.0.0.1:8868/ocr \
   -H 'Content-Type: application/json' \
@@ -82,6 +82,7 @@ curl -s -X POST http://127.0.0.1:8868/ocr \
 - `confidence` — average recognition score on a **0–100** scale, `null` if no
   text was found.
 - `lines` — per-line `{text, confidence, box: [x1, y1, x2, y2]}`.
+- Requests are limited to 8 MB and decoded images to 16 million pixels. Web-page origins are rejected; extension origins receive explicit CORS headers. `/health` reports `ready` separately from liveness.
 - OCR failures return `"ok": false` with HTTP 200; non-200 statuses mean
   transport-level problems.
 
@@ -106,3 +107,12 @@ curl -s -X POST http://127.0.0.1:8868/ocr \
   response carries `Access-Control-Allow-Origin: *`.
 - **Language**: models are pinned to Korean (`OCR_LANG` in `server.py`) since
   the extension targets Korean webtoons.
+
+
+## Transport regression tests
+
+From the repository root, install Flask, Pillow, and NumPy in an isolated virtual
+environment, then run `python -B -m unittest discover -s tests -p "test_*.py"`.
+These tests stub inference and never import PaddleOCR or download its models.
+Actual model compatibility/accuracy still needs a real inference smoke test using
+the Python version supported by `requirements.txt`.
