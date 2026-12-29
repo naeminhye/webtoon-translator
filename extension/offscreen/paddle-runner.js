@@ -157,14 +157,14 @@ function paddleCtcGreedyDecode(probs, T, C, charset) {
 
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
 
-  // Mirrors background/worker.js's PADDLE_MODELS_RELEASE/PADDLE_CACHE_NAME —
-  // keep in sync. These are the URLs worker.js's "Download models" flow
-  // fetches into Cache Storage; reading with the identical URL as cache key
-  // is what makes the two contexts share the same cached bytes.
-  const PADDLE_MODELS_RELEASE = 'https://github.com/naeminhye/webtoon-translator/releases/download/paddle-models-v1/';
-  const PADDLE_CACHE_NAME     = 'paddle-ocr-models-v1';
-  const DET_REMOTE_URL = PADDLE_MODELS_RELEASE + 'paddle-det.onnx';
-  const REC_REMOTE_URL = PADDLE_MODELS_RELEASE + 'paddle-rec-korean.onnx';
+  // URLs, cache name and pinned SHA-256 digests come from
+  // shared/model-manifest.js, the same source worker.js's "Download models"
+  // flow uses. Reading with the identical URL as cache key is what makes the
+  // two contexts share the same cached bytes.
+  const PADDLE_CACHE_NAME = WT_MODELS.paddleDet.cacheName;
+  const DET_REMOTE_URL = WT_MODELS.paddleDet.url;
+  const REC_REMOTE_URL = WT_MODELS.paddleRec.url;
+  const PINNED_SHA256  = { [DET_REMOTE_URL]: WT_MODELS.paddleDet.sha256, [REC_REMOTE_URL]: WT_MODELS.paddleRec.sha256 };
   const DICT_URL       = chrome.runtime.getURL('models/korean_dict.txt');
 
   const NOT_INSTALLED_MSG = label =>
@@ -182,7 +182,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   async function loadModelBytes(remoteUrl, bundledPath, label) {
     const cache = await caches.open(PADDLE_CACHE_NAME);
     const cached = await cache.match(remoteUrl);
-    if (cached) return new Uint8Array(await cached.arrayBuffer());
+    if (cached) {
+      const bytes = await cached.arrayBuffer();
+      if (await WT_sha256Hex(bytes) !== PINNED_SHA256[remoteUrl]) {
+        throw new Error('Cached model failed integrity check; remove and download it again in Settings');
+      }
+      return new Uint8Array(bytes);
+    }
 
     try {
       const res = await fetch(chrome.runtime.getURL(bundledPath));
@@ -350,6 +356,16 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     // Distinct from the background-facing OCR_REGION for the same reason
     // ort-runner.js uses DETECT_RUN vs DETECT_BUBBLES: runtime.sendMessage
     // reaches every extension context including this one.
+    if (message.type === 'RESET_PADDLE') {
+      const job = self._ortJobQueue.then(async () => {
+        for (const session of [_detPromise, _recPromise]) { try { await (await session)?.release?.(); } catch {} }
+        _detPromise = _recPromise = _charsetPromise = null;
+        return { ok: true };
+      });
+      self._ortJobQueue = job.catch(() => {});
+      job.then(sendResponse).catch(err => sendResponse({ ok: false, error: err.message }));
+      return true;
+    }
     if (message.type !== 'PADDLE_OCR_RUN') return false;
     const job = self._ortJobQueue.then(() => runPaddleOcr(message.payload.dataUrl));
     self._ortJobQueue = job.catch(() => {});

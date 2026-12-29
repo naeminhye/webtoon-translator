@@ -2,9 +2,9 @@
 
 ## Checklist
 
-1. Create `extension/content/adapters/mysite.js` extending `SiteAdapter`
+1. Add a class to the active `extension/content/bundle.js`. The files in `content/adapters/` are historical prototypes, not build inputs.
 2. Implement all 4 required methods (see below)
-3. Add to `ADAPTERS` array in `extension/content/index.js`
+3. Add to the `ADAPTERS` array in `extension/content/bundle.js`
 4. Add host permission in `manifest.json` → `host_permissions`
 5. Add URL pattern in `manifest.json` → `content_scripts[].matches`
 
@@ -49,3 +49,18 @@ to avoid false triggers from unrelated DOM changes.
   approach: collect the elements and extract the URL from `computedStyle`
 - Kakao splits some panels into 2–3 horizontal image slices — decide whether
   to treat each slice as a separate annotation target or group them
+
+
+## Active runtime integration
+
+`getImages()` is the authoritative input to detection; unrelated document images are
+not scanned. Canvas-based viewers may return persistent panel elements exposing
+`_ocrCanvas` as a live getter for their drawable canvas/image and a stable synthetic
+`src`. Implement `usesFixedOverlay` for viewers that cannot wrap panel elements.
+Do not use a temporary DOM ordinal as identity when the site provides a stable cut ID.
+
+Observers must notify for same-count replacements and source changes, and disconnect
+both the observer and pending debounce timer during cleanup. The chapter scanner uses
+the first panel's nearest scrollable ancestor. Paged viewers need manual page advancement;
+there is no generic next-page API. Test route changes, virtualized panels, canvas panels,
+and unloaded sources using the browser checklist in `testing.md`.

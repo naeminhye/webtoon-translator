@@ -1,34 +1,38 @@
+import '../shared/annotations.js';
+import '../shared/llm-adapters.js';
+import '../shared/model-manifest.js';
+
 /**
  * background/worker.js — chrome.storage.local persistence + OCR/translation pipeline
  */
 
-// Naver/Kakao CDNs enforce a Referer check — requests without one get
-// ERR_CONNECTION_RESET. Derive a plausible Referer from the image URL so
-// every cross-origin panel fetch succeeds without hardcoding per-site values.
-function _refererFor(imageUrl) {
-  try {
-    const u = new URL(imageUrl);
-    // pstatic.net → Naver; fallback to same origin as caller
-    if (u.hostname.endsWith('pstatic.net')) return 'https://comic.naver.com/';
-    if (u.hostname.endsWith('kakaocdn.net') || u.hostname.endsWith('kakao.com')) return 'https://page.kakao.com/';
-    return u.origin + '/';
-  } catch { return ''; }
-}
-
+// Extension requests cannot impersonate the page's origin using Fetch's
+// same-origin-only referrer option. Use host permissions and explicit errors.
 function _fetchImage(imageUrl) {
-  const referer = _refererFor(imageUrl);
-  // Use the `referrer` fetch init option — NOT headers['Referer'] (a forbidden header
-  // that browsers silently strip). The fetch init `referrer` field IS the correct API
-  // for controlling the Referer sent on the request.
-  return fetch(imageUrl, { credentials: 'omit', ...(referer ? { referrer: referer } : {}) });
+  if (!/^https?:\/\//.test(imageUrl || '')) throw new Error('Panel image URL is unavailable');
+  return fetch(imageUrl, { credentials: 'include', signal: AbortSignal.timeout(30000) }).then(response => {
+    if (!response.ok) throw new Error(`Panel image HTTP ${response.status}`);
+    return response;
+  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const respondError = err => sendResponse({ ok: false, error: err.message || String(err) });
   switch (message.type) {
-    case 'SAVE_TRANSLATIONS':   handleSave(message.payload).then(sendResponse);   return true;
-    case 'LOAD_TRANSLATIONS':   handleLoad(message.payload).then(sendResponse);   return true;
-    case 'DELETE_ANNOTATION':   handleDelete(message.payload).then(sendResponse); return true;
-    case 'CLEAR_CHAPTER':       handleClear(message.payload).then(sendResponse);  return true;
+    case 'SAVE_TRANSLATIONS':   handleSave(message.payload).then(sendResponse).catch(respondError);   return true;
+    case 'LOAD_TRANSLATIONS':   handleLoad(message.payload).then(sendResponse).catch(respondError);   return true;
+    case 'DELETE_ANNOTATION':   handleDelete(message.payload).then(sendResponse).catch(respondError); return true;
+    case 'CLEAR_CHAPTER':       handleClear(message.payload).then(sendResponse).catch(respondError);  return true;
+    case 'LLM_REQUEST':
+      handleLlmRequest(message.payload).then(sendResponse).catch(respondError); return true;
+    case 'TRANSLATE_TEXT':
+      handleGoogleTranslate(message.payload).then(sendResponse).catch(respondError); return true;
+    case 'GET_STORAGE_USAGE':
+      chrome.storage.local.getBytesInUse(null).then(usage => sendResponse({ ok: true, usage, quota: chrome.storage.local.QUOTA_BYTES })).catch(respondError); return true;
+    case 'EXPORT_CHAPTER':
+      handleExport(message.payload).then(sendResponse).catch(respondError); return true;
+    case 'IMPORT_FILE':
+      handleImport(message.payload).then(sendResponse).catch(respondError); return true;
     case 'OCR_REGION':
       handleOcr(message.payload)
         .then(sendResponse)
@@ -56,6 +60,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         url: [
           'https://comic.naver.com/*', 'https://m.comic.naver.com/*',
           'https://page.kakao.com/*', 'https://ridibooks.com/*',
+          'https://www.bomtoon.com/*', 'https://www.lezhin.com/*', 'https://www.qtoon.co.kr/*',
         ],
       }, (tabs) => {
         for (const tab of tabs) {
@@ -66,48 +71,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       return false;
     case 'PADDLE_MODELS_STATUS':
-      paddleModelsStatus().then(sendResponse);
+      paddleModelsStatus().then(sendResponse).catch(respondError);
       return true;
     case 'PADDLE_MODELS_DOWNLOAD':
-      paddleModelsDownload().then(sendResponse);
+      paddleModelsDownload().then(sendResponse).catch(respondError);
       return true;
     case 'PADDLE_MODELS_CLEAR':
-      paddleModelsClear().then(sendResponse);
+      paddleModelsClear().then(sendResponse).catch(respondError);
       return true;
     case 'COMIC_DETECTOR_STATUS':
-      comicDetectorStatus().then(sendResponse);
+      comicDetectorStatus().then(sendResponse).catch(respondError);
       return true;
     case 'COMIC_DETECTOR_DOWNLOAD':
-      comicDetectorDownload().then(sendResponse);
+      comicDetectorDownload().then(sendResponse).catch(respondError);
       return true;
     case 'COMIC_DETECTOR_CLEAR':
-      comicDetectorClear().then(sendResponse);
+      comicDetectorClear().then(sendResponse).catch(respondError);
       return true;
     case 'DISCARD_OCR_STAT':
       // Awaited + sendResponse (not fire-and-forget) for the same reason
       // recordOcrStat's own call site is awaited: an un-awaited storage
       // write here could race the service worker being torn down as idle.
       discardOcrStat(message.payload?.provider, message.payload?.confidence)
-        .then(() => sendResponse({ ok: true }));
+        .then(() => sendResponse({ ok: true })).catch(respondError);
       return true;
     case 'GET_OCR_STATS':
       chrome.storage.local.get({ [OCR_STATS_KEY]: {} })
-        .then(stored => sendResponse({ ok: true, stats: stored[OCR_STATS_KEY] }));
+        .then(stored => sendResponse({ ok: true, stats: stored[OCR_STATS_KEY] })).catch(respondError);
       return true;
     case 'RESET_OCR_STATS':
-      chrome.storage.local.set({ [OCR_STATS_KEY]: {} })
-        .then(() => sendResponse({ ok: true }));
+      resetOcrStats()
+        .then(() => sendResponse({ ok: true })).catch(respondError);
       return true;
     case 'SAVE_BATCH_RUN_STAT':
-      recordBatchRunStat(message.payload).then(() => sendResponse({ ok: true }));
+      recordBatchRunStat(message.payload).then(() => sendResponse({ ok: true })).catch(respondError);
       return true;
     case 'GET_BATCH_RUN_STATS':
       chrome.storage.local.get({ [BATCH_RUN_STATS_KEY]: {} })
-        .then(stored => sendResponse({ ok: true, stats: stored[BATCH_RUN_STATS_KEY] }));
+        .then(stored => sendResponse({ ok: true, stats: stored[BATCH_RUN_STATS_KEY] })).catch(respondError);
       return true;
     case 'RESET_BATCH_RUN_STATS':
-      chrome.storage.local.set({ [BATCH_RUN_STATS_KEY]: {} })
-        .then(() => sendResponse({ ok: true }));
+      resetBatchStats()
+        .then(() => sendResponse({ ok: true })).catch(respondError);
       return true;
   }
 });
@@ -146,6 +151,11 @@ async function _getTileBitmap(url) {
 //                                      (host_permissions bypasses CORS) and
 //                                      crop the [sy, sy+sh] height fraction
 async function handleDetectBubbles({ dataUrl: precomposed, imageUrl, sy, sh, tileIndex }) {
+  const status = await comicDetectorStatus();
+  if (status.det === 'missing') return {
+    errorCode: 'MODEL_NOT_INSTALLED', boxes: [], tileIndex,
+    error: 'Bubble detector model not installed — open Settings → General → Bubble Detector Model and click "Download model".',
+  };
   let dataUrl = precomposed;
   if (!dataUrl) {
     const bitmap = await _getTileBitmap(imageUrl);
@@ -163,53 +173,152 @@ async function handleDetectBubbles({ dataUrl: precomposed, imageUrl, sy, sh, til
     });
   }
   await ensureOffscreen();
-  return chrome.runtime.sendMessage({ type: 'DETECT_RUN', payload: { dataUrl, tileIndex } });
+  return runOffscreen({ type: 'DETECT_RUN', payload: { dataUrl, tileIndex } });
 }
 
-async function handleSave({ site, titleId, chapterId, annotations }) {
-  const key      = storageKey(site, titleId, chapterId);
-  const existing = await getLocal(key) || { site, titleId, chapterId, annotations: [] };
-
-  for (const incoming of annotations) {
-    const incomingKey = annKey(incoming);
-    const idx = existing.annotations.findIndex(a => annKey(a) === incomingKey);
-    if (idx >= 0) existing.annotations[idx] = incoming;
-    else          existing.annotations.push(incoming);
+// Serialize every read/modify/write for a chapter, including migration and clear.
+const chapterQueues = new Map();
+function chapterTransaction(key, action) {
+  const job = (chapterQueues.get(key) || Promise.resolve()).then(action);
+  const tail = job.catch(() => {});
+  chapterQueues.set(key, tail);
+  tail.finally(() => { if (chapterQueues.get(key) === tail) chapterQueues.delete(key); });
+  return job;
+}
+function validateMeta({ site, titleId, chapterId }) {
+  if (![site, titleId, chapterId].every(v => typeof v === 'string' && v && v !== 'unknown' && v.length <= 200 && !v.includes(':'))) {
+    throw new Error('Chapter identity is unavailable; reload the viewer before translating');
   }
-
-  await chrome.storage.local.set({ [key]: existing });
-  return { ok: true };
 }
-
-async function handleLoad({ site, titleId, chapterId }) {
-  const key  = storageKey(site, titleId, chapterId);
-  const data = await getLocal(key);
-  const raw  = data?.annotations || [];
-
-  // Dedupe
-  const seen = new Map();
-  for (const ann of raw) {
-    const k = annKey(ann);
-    const existing = seen.get(k);
-    if (!existing || new Date(ann.createdAt) >= new Date(existing.createdAt)) seen.set(k, ann);
+// Data written before validation existed may contain records the current
+// validator rejects. Throwing here would make the whole chapter unloadable and
+// unsavable, so invalid records are moved to `quarantinedAnnotations` (kept,
+// never rendered) instead. Returns true if `data` changed and should be persisted.
+function migrateAnnotations(data) {
+  let changed = false;
+  if (!Array.isArray(data.annotations)) { data.annotations = []; changed = true; }
+  const valid = [];
+  for (const a of data.annotations) {
+    try { WT_Annotations.validate(a); } catch {
+      (data.quarantinedAnnotations ||= []).push(a);
+      changed = true;
+      continue;
+    }
+    if (!a.id || !a.language || !a.status) changed = true;
+    a.id ||= crypto.randomUUID();
+    a.language ||= 'vi';
+    a.status ||= 'translated';
+    valid.push(a);
   }
-
-  return { annotations: [...seen.values()] };
+  data.annotations = valid;
+  return changed;
 }
-
-async function handleDelete({ site, titleId, chapterId, annKey: keyToDelete }) {
-  const key  = storageKey(site, titleId, chapterId);
-  const data = await getLocal(key);
-  if (data) {
-    data.annotations = data.annotations.filter(a => annKey(a) !== keyToDelete);
+async function handleSave(payload) {
+  validateMeta(payload);
+  const { site, titleId, chapterId, revision, annotations } = payload;
+  if (!Array.isArray(annotations) || annotations.length > 10000) throw new Error('Invalid annotations');
+  annotations.forEach(WT_Annotations.validate);
+  const key = storageKey(site, titleId, chapterId);
+  return chapterTransaction(key, async () => {
+    const existing = await getLocal(key) || { site, titleId, chapterId, revision: 0, annotations: [] };
+    migrateAnnotations(existing);
+    if (revision != null && revision !== (existing.revision || 0)) throw new Error('Chapter was cleared in another tab; reload before saving');
+    for (const incoming of annotations) {
+      // Match old clients before assigning a stable ID, preserving existing data.
+      let idx = existing.annotations.findIndex(a => incoming.id ? a.id === incoming.id :
+        a.imageHash === incoming.imageHash && (a.language || 'vi') === (incoming.language || 'vi') &&
+        ['x', 'y', 'w', 'h'].every(k => a.bbox[k] === incoming.bbox[k]));
+      const item = { ...incoming, id: incoming.id || existing.annotations[idx]?.id || crypto.randomUUID(), language: incoming.language || 'vi', status: incoming.status || 'translated' };
+      if (idx >= 0) existing.annotations[idx] = item;
+      else existing.annotations.push(item);
+    }
+    await chrome.storage.local.set({ [key]: existing });
+    return { ok: true, revision: existing.revision || 0 };
+  });
+}
+async function handleLoad(payload) {
+  validateMeta(payload);
+  const { site, titleId, chapterId, language } = payload;
+  const key = storageKey(site, titleId, chapterId);
+  return chapterTransaction(key, async () => {
+    const data = await getLocal(key);
+    if (!data) return { ok: true, revision: 0, annotations: [] };
+    if (migrateAnnotations(data)) await chrome.storage.local.set({ [key]: data });
+    return { ok: true, revision: data.revision || 0, annotations: data.annotations.filter(a => !language || a.language === language) };
+  });
+}
+async function handleDelete(payload) {
+  validateMeta(payload);
+  const key = storageKey(payload.site, payload.titleId, payload.chapterId);
+  return chapterTransaction(key, async () => {
+    const data = await getLocal(key);
+    if (!data) return { ok: true, removed: 0 };
+    if (payload.revision != null && payload.revision !== (data.revision || 0)) throw new Error('Chapter changed; reload before deleting');
+    migrateAnnotations(data); // annKey() needs a valid bbox on every record
+    const before = data.annotations.length;
+    data.annotations = data.annotations.filter(a => annKey(a) !== payload.annKey);
     await chrome.storage.local.set({ [key]: data });
+    return { ok: true, removed: before - data.annotations.length };
+  });
+}
+async function handleClear(payload) {
+  validateMeta(payload);
+  const { site, titleId, chapterId } = payload;
+  const key = storageKey(site, titleId, chapterId);
+  return chapterTransaction(key, async () => {
+    const previous = await getLocal(key);
+    const revision = (previous?.revision || 0) + 1;
+    await chrome.storage.local.set({ [key]: { site, titleId, chapterId, revision, annotations: [] } });
+    return { ok: true, revision };
+  });
+}
+async function handleExport({ site, titleId }) {
+  const all = await chrome.storage.local.get(null);
+  const chapters = Object.entries(all).filter(([key]) => key.startsWith(`wt:${site}:${titleId}:`)).map(([, value]) => value);
+  return { ok: true, exportData: { schemaVersion: 1, site, titleId, chapters } };
+}
+async function handleImport({ jsonString }) {
+  if (typeof jsonString !== 'string' || jsonString.length > 10 * 1024 * 1024) throw new Error('Import must be a JSON file smaller than 10 MB');
+  const data = JSON.parse(jsonString);
+  if (data.schemaVersion !== 1 || !Array.isArray(data.chapters) || data.chapters.length > 1000) throw new Error('Unsupported backup format');
+  // Validate the entire file before performing any writes.
+  let total = 0;
+  for (const chapter of data.chapters) {
+    validateMeta(chapter);
+    if (chapter.site !== data.site || chapter.titleId !== data.titleId || !Array.isArray(chapter.annotations)) throw new Error('Invalid backup chapter');
+    total += chapter.annotations.length;
+    if (total > 10000) throw new Error('Backup contains too many annotations');
+    chapter.annotations.forEach(WT_Annotations.validate);
   }
-  return { ok: true, removed: data ? data.annotations.length : 0 };
+  for (const chapter of data.chapters) await handleSave({ ...chapter, revision: undefined });
+  return { ok: true, imported: total };
 }
 
-async function handleClear({ site, titleId, chapterId }) {
-  await chrome.storage.local.remove(storageKey(site, titleId, chapterId));
-  return { ok: true };
+// Provider requests originate in the extension, never the host website.
+async function handleLlmRequest({ provider, operation, prompt, base64Data, mimeType }) {
+  if (!['text', 'vision'].includes(operation) || typeof prompt !== 'string' || prompt.length > 100000) throw new Error('Invalid LLM request');
+  const s = await chrome.storage.local.get(['wt:byok-provider', 'wt:byok-model', 'wt:byok-key', 'wt:translate-provider']);
+  if (s['wt:translate-provider'] !== 'byok' || provider !== s['wt:byok-provider'] || !s['wt:byok-key'] || !s['wt:byok-model']) throw new Error('BYOK provider is not configured');
+  const adapter = getLlmAdapter(provider);
+  if (!adapter) throw new Error('Unknown LLM provider');
+  const origins = { openai: 'https://api.openai.com/*', anthropic: 'https://api.anthropic.com/*', gemini: 'https://generativelanguage.googleapis.com/*' };
+  if (!await chrome.permissions.contains({ origins: [origins[provider]] })) throw new Error('Allow provider access in Settings first');
+  let text;
+  if (operation === 'vision') {
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mimeType) || typeof base64Data !== 'string' || base64Data.length > 8 * 1024 * 1024) throw new Error('Invalid vision image');
+    text = await adapter.callVisionApi(s['wt:byok-key'], s['wt:byok-model'], base64Data, mimeType, prompt);
+  } else text = await adapter.callApi(s['wt:byok-key'], s['wt:byok-model'], prompt);
+  if (!text?.trim()) throw new Error('Provider returned no translation');
+  return { ok: true, text };
+}
+async function handleGoogleTranslate({ text, targetLang }) {
+  if (typeof text !== 'string' || !text.trim() || text.length > 10000 || !['vi', 'en'].includes(targetLang)) throw new Error('Invalid translation request');
+  const res = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${targetLang}&dt=t&q=${encodeURIComponent(text)}`, { signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`Google Translate HTTP ${res.status}`);
+  const data = await res.json();
+  const translated = data?.[0]?.map(part => part[0]).join('');
+  if (!translated?.trim()) throw new Error('Google returned no translation');
+  return { ok: true, text: translated };
 }
 
 // ── OCR ───────────────────────────────────────────────────────────────────────
@@ -239,6 +348,17 @@ const OCR_STATS_KEY = 'wt:ocr-stats';
 // lose an update to each other — same rationale as offscreen/paddle-runner.js's
 // self._ortJobQueue.
 let _statsQueue = Promise.resolve();
+
+function resetOcrStats() {
+  const job = _statsQueue.then(() => chrome.storage.local.set({ [OCR_STATS_KEY]: {} }));
+  _statsQueue = job.catch(() => {});
+  return job;
+}
+function resetBatchStats() {
+  const job = _batchStatsQueue.then(() => chrome.storage.local.set({ [BATCH_RUN_STATS_KEY]: {} }));
+  _batchStatsQueue = job.catch(() => {});
+  return job;
+}
 
 function recordOcrStat(provider, confidence) {
   if (!provider) return;
@@ -643,6 +763,7 @@ async function handleOcr({ dataUrl, imageUrl, bbox, refineCrop = true }) {
   const stored = await chrome.storage.local.get({
     [OCR_PROVIDER_KEY]:  'tesseract',
     [PADDLE_URL_KEY]:    '',
+    'wt:paddleocr-token': '',
   });
   const provider = stored[OCR_PROVIDER_KEY];
 
@@ -676,7 +797,7 @@ async function handleOcr({ dataUrl, imageUrl, bbox, refineCrop = true }) {
   let result;
   if (provider === 'paddleocr') {
     const endpoint = (stored[PADDLE_URL_KEY] || DEFAULT_PADDLE_URL).replace(/\/+$/, '');
-    result = await paddleOcrRun(finalDataUrl, endpoint);
+    result = await paddleOcrRun(finalDataUrl, endpoint, stored['wt:paddleocr-token']);
   } else if (provider === 'paddleocr-local') {
     result = await paddleLocalRun(finalDataUrl);
   } else {
@@ -695,7 +816,7 @@ async function handleOcr({ dataUrl, imageUrl, bbox, refineCrop = true }) {
   if (result?.ok !== false) {
     await recordOcrStat(result.provider || provider, typeof result?.confidence === 'number' ? result.confidence : null);
   }
-  return result;
+  return { ...result, dataUrl: finalDataUrl };
 }
 
 // Strip non-Korean noise from OCR output while preserving valid Korean text
@@ -773,13 +894,17 @@ async function handleOcrStitch({ clips, refineCrop = true }) {
 
 // No cleanKoreanOcrText() here — that filter exists to scrub Tesseract garbage
 // and would strip digits/Latin from otherwise-good output.
-async function paddleOcrRun(dataUrl, endpoint) {
+async function paddleOcrRun(dataUrl, endpoint, token = '') {
+  const url = new URL(endpoint);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid OCR server URL');
+  if (!await chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] })) throw new Error('Allow access to this server in Settings first');
   let res;
   try {
     res = await fetch(`${endpoint}/ocr`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify({ image: dataUrl }),
+      signal: AbortSignal.timeout(120000),
     });
   } catch (_) {
     return { ok: false, error: `PaddleOCR server unreachable at ${endpoint} — is it running? (see server/paddleocr/README.md)` };
@@ -807,13 +932,49 @@ function ensureOffscreen() {
     offscreenReady = (async () => {
       if (await chrome.offscreen.hasDocument()) return;
       await chrome.offscreen.createDocument({
-        url: 'offscreen/ocr.html',
-        reasons: ['WORKERS'],
-        justification: 'Run Tesseract.js OCR (WASM web workers) on user-selected panel regions',
+        url: 'offscreen/ocr.html', reasons: ['WORKERS'],
+        justification: 'Run on-device OCR and text detection in WASM workers',
       });
-    })().catch(err => { offscreenReady = null; throw err; });
+    })().finally(() => { offscreenReady = null; });
   }
   return offscreenReady;
+}
+
+// The offscreen document runs one job at a time per engine: Tesseract has its
+// own queue (ocr.js) and every ONNX job (bubble detection + in-browser
+// PaddleOCR) shares self._ortJobQueue. If several requests were sent at once,
+// each one's timeout would include time spent waiting behind the others, so a
+// busy batch could hit the timeout with nothing actually hung — and the
+// timeout closes the whole document, failing every in-flight job. Dispatching
+// one message per engine from here means the timer measures only that job.
+const _offscreenLanes = new Map(); // lane -> tail promise
+function offscreenLane(message) {
+  return message.type === 'OCR_RUN' ? 'tesseract' : 'onnx';
+}
+function runOffscreen(message) {
+  const lane = offscreenLane(message);
+  const job = (_offscreenLanes.get(lane) || Promise.resolve()).then(() => dispatchOffscreen(message));
+  const tail = job.catch(() => {});
+  _offscreenLanes.set(lane, tail);
+  tail.finally(() => { if (_offscreenLanes.get(lane) === tail) _offscreenLanes.delete(lane); });
+  return job;
+}
+
+async function dispatchOffscreen(message) {
+  await ensureOffscreen();
+  let timer;
+  try {
+    return await Promise.race([
+      chrome.runtime.sendMessage(message),
+      new Promise((_, reject) => {
+        timer = setTimeout(async () => {
+          try { await chrome.offscreen.closeDocument(); } catch { /* already closed */ }
+          offscreenReady = null;
+          reject(new Error('Inference timed out; the engine was reset. Retry the region.'));
+        }, 120000);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
 }
 
 async function tesseractRun(dataUrl, isSingleLine = false) {
@@ -824,10 +985,11 @@ async function tesseractRun(dataUrl, isSingleLine = false) {
   let lastErr = null;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'OCR_RUN', payload: { dataUrl, isSingleLine } });
+      const res = await runOffscreen({ type: 'OCR_RUN', payload: { dataUrl, isSingleLine } });
       if (res) return res;
       lastErr = new Error('OCR worker did not respond');
     } catch (err) {
+      if (/timed out/i.test(err.message || '')) throw err;
       lastErr = err;
     }
     await new Promise(r => setTimeout(r, 200 * (attempt + 1)));
@@ -845,10 +1007,11 @@ async function paddleLocalRun(dataUrl) {
   let lastErr = null;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'PADDLE_OCR_RUN', payload: { dataUrl } });
+      const res = await runOffscreen({ type: 'PADDLE_OCR_RUN', payload: { dataUrl } });
       if (res) return res;
       lastErr = new Error('PaddleOCR worker did not respond');
     } catch (err) {
+      if (/timed out/i.test(err.message || '')) throw err;
       lastErr = err;
     }
     await new Promise(r => setTimeout(r, 200 * (attempt + 1)));
@@ -869,12 +1032,9 @@ async function paddleLocalRun(dataUrl) {
 // extension context calls caches.open(), so offscreen/paddle-runner.js reads
 // the exact same cache when it builds the ONNX sessions — no message-passing
 // needed between this download step and actual OCR use.
-const PADDLE_MODELS_RELEASE = 'https://github.com/naeminhye/webtoon-translator/releases/download/paddle-models-v1/';
-const PADDLE_CACHE_NAME     = 'paddle-ocr-models-v1';
-const PADDLE_MODEL_FILES = {
-  det: { url: PADDLE_MODELS_RELEASE + 'paddle-det.onnx',        label: 'detector',   approxMB: 4.7 },
-  rec: { url: PADDLE_MODELS_RELEASE + 'paddle-rec-korean.onnx', label: 'recognizer', approxMB: 10.6 },
-};
+// URLs, cache names and pinned digests: see shared/model-manifest.js.
+const PADDLE_CACHE_NAME  = WT_MODELS.paddleDet.cacheName;
+const PADDLE_MODEL_FILES = { det: WT_MODELS.paddleDet, rec: WT_MODELS.paddleRec };
 
 function broadcastPaddleModelsEvent(payload) {
   chrome.runtime.sendMessage({ type: 'PADDLE_MODELS_EVENT', payload }, () => void chrome.runtime.lastError);
@@ -883,33 +1043,58 @@ function broadcastPaddleModelsEvent(payload) {
 async function paddleModelsStatus() {
   const cache = await caches.open(PADDLE_CACHE_NAME);
   const status = { ok: true, downloading: _paddleDownloadInFlight };
-  for (const [key, { url }] of Object.entries(PADDLE_MODEL_FILES)) {
-    status[key] = (await cache.match(url)) ? 'cached' : 'missing';
+  for (const [key, file] of Object.entries(PADDLE_MODEL_FILES)) {
+    status[key] = (await matchPinnedModel(cache, file)) ? 'cached' : 'missing';
   }
   return status;
 }
 
 let _paddleDownloadInFlight = false;
 
+// Rejects anything whose bytes don't hash to the digest pinned in
+// shared/model-manifest.js, before it is ever written to Cache Storage.
+async function verifiedModelResponse(response, expectedSha256) {
+  if (!/^[a-f0-9]{64}$/.test(expectedSha256 || '')) throw new Error('No pinned digest for this model');
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength < 1024 || bytes.byteLength > 200 * 1024 * 1024) throw new Error('Invalid model download size');
+  const contentType = response.headers.get('Content-Type') || '';
+  if (/text\/|json|html/i.test(contentType)) throw new Error('Model download returned a document instead of ONNX data');
+  const hex = await WT_sha256Hex(bytes);
+  if (hex !== expectedSha256) throw new Error('Model download failed its integrity check (unexpected SHA-256); not installed');
+  return new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream', 'X-WT-SHA256': hex } });
+}
+
+// A cache entry counts as installed only if it was stored with the pinned
+// digest. Entries from an older build (or a different model) are deleted so
+// the next download replaces them. The runners re-hash the bytes on load.
+async function matchPinnedModel(cache, { url, sha256 }) {
+  const cached = await cache.match(url);
+  if (!cached) return undefined;
+  if (cached.headers.get('X-WT-SHA256') === sha256) return cached;
+  await cache.delete(url);
+  return undefined;
+}
+
 async function paddleModelsDownload() {
   if (_paddleDownloadInFlight) return { ok: false, error: 'A download is already in progress.' };
   _paddleDownloadInFlight = true;
   try {
     const cache = await caches.open(PADDLE_CACHE_NAME);
-    for (const [key, { url, label }] of Object.entries(PADDLE_MODEL_FILES)) {
-      if (await cache.match(url)) {
+    for (const [key, file] of Object.entries(PADDLE_MODEL_FILES)) {
+      const { url, label, sha256 } = file;
+      if (await matchPinnedModel(cache, file)) {
         broadcastPaddleModelsEvent({ stage: key, state: 'done', cached: true });
         continue;
       }
       broadcastPaddleModelsEvent({ stage: key, state: 'downloading' });
       let res;
       try {
-        res = await fetch(url);
+        res = await fetch(url, { signal: AbortSignal.timeout(120000) });
       } catch (err) {
         throw new Error(`Could not reach the ${label} model download (${err.message || err}) — check your connection.`);
       }
       if (!res.ok) throw new Error(`${label} model download failed: HTTP ${res.status}`);
-      await cache.put(url, res);
+      await cache.put(url, await verifiedModelResponse(res, sha256));
       broadcastPaddleModelsEvent({ stage: key, state: 'done' });
     }
     broadcastPaddleModelsEvent({ stage: 'all', state: 'done' });
@@ -924,8 +1109,10 @@ async function paddleModelsDownload() {
 }
 
 async function paddleModelsClear() {
+  if (_paddleDownloadInFlight) return { ok: false, error: 'Wait for the model download to finish before removing it.' };
   const cache = await caches.open(PADDLE_CACHE_NAME);
   for (const { url } of Object.values(PADDLE_MODEL_FILES)) await cache.delete(url);
+  if (await chrome.offscreen.hasDocument()) await chrome.runtime.sendMessage({ type: 'RESET_PADDLE' });
   return { ok: true };
 }
 
@@ -934,22 +1121,36 @@ async function paddleModelsClear() {
 // is gitignored (see extension/models/README.md) and a Web-Store install can't
 // have it dropped into the package directory, so offscreen/ort-runner.js reads
 // it from this same-origin Cache Storage entry instead of chrome.runtime.getURL.
-const COMIC_DETECTOR_RELEASE = 'https://github.com/naeminhye/webtoon-translator/releases/download/comic-text-detector-v1/';
-const COMIC_DETECTOR_CACHE_NAME = 'comic-text-detector-models-v1';
-const COMIC_DETECTOR_FILE = {
-  url: COMIC_DETECTOR_RELEASE + 'comic-text-detector.onnx',
-  label: 'bubble detector',
-  approxMB: 50,
-};
+const COMIC_DETECTOR_FILE       = WT_MODELS.comicDetector;
+const COMIC_DETECTOR_CACHE_NAME = COMIC_DETECTOR_FILE.cacheName;
 
 function broadcastComicDetectorEvent(payload) {
   chrome.runtime.sendMessage({ type: 'COMIC_DETECTOR_EVENT', payload }, () => void chrome.runtime.lastError);
 }
 
+function notifyDetectorAvailability(available) {
+  const url = chrome.runtime.getManifest().content_scripts.flatMap(script => script.matches);
+  chrome.tabs.query({ url }, tabs => {
+    for (const tab of tabs) {
+      if (tab.id != null) chrome.tabs.sendMessage(tab.id, { type: 'DETECTOR_MODEL_CHANGED', available }, () => void chrome.runtime.lastError);
+    }
+  });
+}
+
+let bundledDetectorPresence = null;
 async function comicDetectorStatus() {
   const cache = await caches.open(COMIC_DETECTOR_CACHE_NAME);
-  const cached = await cache.match(COMIC_DETECTOR_FILE.url);
-  return { ok: true, downloading: _comicDetectorDownloadInFlight, det: cached ? 'cached' : 'missing' };
+  const cached = await matchPinnedModel(cache, COMIC_DETECTOR_FILE);
+  let bundled = false;
+  if (!cached) {
+    // Packaged files are immutable until extension reload; probe the dev fallback once.
+    bundledDetectorPresence ||= fetch(chrome.runtime.getURL('models/comic-text-detector.onnx')).then(response => {
+      response.body?.cancel().catch(() => {});
+      return response.ok;
+    }).catch(() => false);
+    bundled = await bundledDetectorPresence;
+  }
+  return { ok: true, downloading: _comicDetectorDownloadInFlight, det: cached ? 'cached' : bundled ? 'bundled' : 'missing' };
 }
 
 let _comicDetectorDownloadInFlight = false;
@@ -958,24 +1159,26 @@ async function comicDetectorDownload() {
   if (_comicDetectorDownloadInFlight) return { ok: false, error: 'A download is already in progress.' };
   _comicDetectorDownloadInFlight = true;
   try {
-    const { url, label } = COMIC_DETECTOR_FILE;
+    const { url, label, sha256 } = COMIC_DETECTOR_FILE;
     const cache = await caches.open(COMIC_DETECTOR_CACHE_NAME);
-    if (await cache.match(url)) {
+    if (await matchPinnedModel(cache, COMIC_DETECTOR_FILE)) {
       broadcastComicDetectorEvent({ stage: 'det', state: 'done', cached: true });
       broadcastComicDetectorEvent({ stage: 'all', state: 'done' });
+      notifyDetectorAvailability(true);
       return { ok: true };
     }
     broadcastComicDetectorEvent({ stage: 'det', state: 'downloading' });
     let res;
     try {
-      res = await fetch(url);
+      res = await fetch(url, { signal: AbortSignal.timeout(120000) });
     } catch (err) {
       throw new Error(`Could not reach the ${label} model download (${err.message || err}) — check your connection.`);
     }
     if (!res.ok) throw new Error(`${label} model download failed: HTTP ${res.status}`);
-    await cache.put(url, res);
+    await cache.put(url, await verifiedModelResponse(res, sha256));
     broadcastComicDetectorEvent({ stage: 'det', state: 'done' });
     broadcastComicDetectorEvent({ stage: 'all', state: 'done' });
+    notifyDetectorAvailability(true);
     return { ok: true };
   } catch (err) {
     const error = err.message || String(err);
@@ -987,8 +1190,11 @@ async function comicDetectorDownload() {
 }
 
 async function comicDetectorClear() {
+  if (_comicDetectorDownloadInFlight) return { ok: false, error: 'Wait for the model download to finish before removing it.' };
   const cache = await caches.open(COMIC_DETECTOR_CACHE_NAME);
   await cache.delete(COMIC_DETECTOR_FILE.url);
+  if (await chrome.offscreen.hasDocument()) await chrome.runtime.sendMessage({ type: 'RESET_DETECTOR' });
+  notifyDetectorAvailability(false);
   return { ok: true };
 }
 
@@ -1069,23 +1275,40 @@ async function updateBadge() {
   if (!enabled) await chrome.action.setBadgeBackgroundColor({ color: '#94a3b8' });
 }
 
+// ── BYOK "configured" flag ────────────────────────────────────────────────────
+// Content scripts must never read the API key itself (LLM calls are made here,
+// see handleLlmRequest). They only need to know whether one is set, so this
+// worker mirrors the key's presence into a non-secret boolean.
+const BYOK_KEY_KEY        = 'wt:byok-key';
+const BYOK_CONFIGURED_KEY = 'wt:byok-configured';
+
+async function syncByokConfigured() {
+  const stored = await chrome.storage.local.get({ [BYOK_KEY_KEY]: '', [BYOK_CONFIGURED_KEY]: null });
+  const configured = typeof stored[BYOK_KEY_KEY] === 'string' && !!stored[BYOK_KEY_KEY].trim();
+  if (stored[BYOK_CONFIGURED_KEY] !== configured) await chrome.storage.local.set({ [BYOK_CONFIGURED_KEY]: configured });
+}
+
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && ENABLED_KEY in changes) updateBadge();
+  if (area !== 'local') return;
+  if (ENABLED_KEY in changes) updateBadge();
+  if (BYOK_KEY_KEY in changes) syncByokConfigured().catch(err => console.warn('[worker] BYOK flag sync failed:', err));
 });
 
 chrome.runtime.onInstalled.addListener(updateBadge);
 chrome.runtime.onStartup.addListener(updateBadge);
 updateBadge();
+// Also covers installs upgraded from a version without the flag.
+syncByokConfigured().catch(err => console.warn('[worker] BYOK flag sync failed:', err));
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 /** Stable unique key for an annotation — survives round-trips */
 function annKey(a) {
-  return `${a.imageHash}::${a.bbox.x.toFixed(1)}::${a.bbox.y.toFixed(1)}`;
+  return WT_Annotations.key(a);
 }
 
 function storageKey(site, titleId, chapterId) { return `wt:${site}:${titleId}:${chapterId}`; }
 
 function getLocal(key) {
-  return new Promise(resolve => chrome.storage.local.get(key, r => resolve(r[key])));
+  return chrome.storage.local.get(key).then(result => result[key]);
 }

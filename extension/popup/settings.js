@@ -107,6 +107,17 @@ const AUTO_DETECT_KEY        = 'wt:auto-detect';
 const DEFAULT_PADDLE_URL = 'http://127.0.0.1:8868';
 
 async function initOcrSettings() {
+  const token = await chrome.storage.local.get({ 'wt:paddleocr-token': '' });
+  $('paddleocr-token').value = token['wt:paddleocr-token'];
+  $('paddleocr-token').addEventListener('change', e => chrome.storage.local.set({ 'wt:paddleocr-token': e.target.value.trim() }));
+  $('paddleocr-permission-btn').addEventListener('click', async () => {
+    try {
+      const url = new URL($('paddleocr-url').value.trim() || DEFAULT_PADDLE_URL);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Use an HTTP(S) URL without embedded credentials');
+      const granted = await chrome.permissions.request({ origins: [`${url.protocol}//${url.hostname}/*`] });
+      $('paddleocr-permission-btn').textContent = granted ? 'Server access allowed' : 'Server access declined';
+    } catch (err) { $('paddleocr-permission-btn').textContent = err.message; }
+  });
   const stored = await chrome.storage.local.get({
     [OCR_PROVIDER_KEY]:  'tesseract',
     [PADDLE_URL_KEY]:    '',
@@ -300,6 +311,9 @@ async function initOcrSettings() {
 }
 
 async function initTranslationSettings() {
+  const fallback = await chrome.storage.local.get({ 'wt:allow-network-fallback': false });
+  $('allow-network-fallback').checked = fallback['wt:allow-network-fallback'];
+  $('allow-network-fallback').addEventListener('change', e => chrome.storage.local.set({ 'wt:allow-network-fallback': e.target.checked }));
   const stored = await chrome.storage.local.get({
     [TRANSLATE_PROVIDER_KEY]: 'chrome-builtin',
     [TRANSLATE_LANG_KEY]:     'vi',
@@ -701,13 +715,13 @@ async function initDisplaySettings() {
   }
 
   function renderComicDetectorStatus(status) {
-    const ready = status.det === 'cached';
+    const ready = status.det === 'cached' || status.det === 'bundled';
     setComicDetectorDot(ready ? 'ready' : (status.downloading ? 'downloading' : 'missing'));
     const btn = $('comic-detector-download-btn');
     btn.disabled = status.downloading || ready;
     btn.textContent = status.downloading ? 'Downloading…' : (ready ? 'Model ready' : 'Download model');
-    $('comic-detector-clear-btn').classList.toggle('hidden', !ready || status.downloading);
-    if (!status.downloading) $('comic-detector-error').classList.add('hidden');
+    $('comic-detector-clear-btn').classList.toggle('hidden', status.det !== 'cached' || status.downloading);
+    if (ready) $('comic-detector-error').classList.add('hidden');
     // Auto-detect is a no-op without this model — surface it near the toggle
     // itself, not just as a small status dot the user might not scroll to.
     $('auto-detect-model-warning').classList.toggle('hidden', ready || !autoDetect.checked);

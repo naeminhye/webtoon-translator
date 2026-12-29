@@ -60,6 +60,7 @@ function getWorker() {
       broadcast('ready');
       return worker;
     }).catch(err => {
+      workerPromise = null;
       broadcast('error', undefined, err.message || String(err));
       throw err;
     });
@@ -115,23 +116,36 @@ async function _upscaleForOcr(dataUrl, factor) {
   });
 }
 
+let recognitionQueue = Promise.resolve();
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type !== 'OCR_RUN') return;
-  (async () => {
+  const job = recognitionQueue.then(async () => {
+    let timer, worker, abandoned = false;
     try {
-      const worker = await getWorker();
-      await worker.setParameters({
-        tessedit_pageseg_mode: message.payload.isSingleLine ? Tesseract.PSM.SINGLE_LINE : Tesseract.PSM.SINGLE_BLOCK,
+      const recognition = (async () => {
+        worker = await getWorker();
+        if (abandoned) { await worker.terminate?.(); throw new Error('OCR request expired'); }
+        await worker.setParameters({
+          tessedit_pageseg_mode: message.payload.isSingleLine ? Tesseract.PSM.SINGLE_LINE : Tesseract.PSM.SINGLE_BLOCK,
+        });
+        const image = await _upscaleForOcr(message.payload.dataUrl, OCR_UPSCALE_FACTOR);
+        const { data } = await worker.recognize(image);
+        return { ok: true, text: (data.text || '').replace(/\s+/g, ' ').trim(),
+          confidence: typeof data.confidence === 'number' ? data.confidence : 0 };
+      })();
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('OCR timed out; retry the region')), 120000);
       });
-      const upscaledDataUrl = await _upscaleForOcr(message.payload.dataUrl, OCR_UPSCALE_FACTOR);
-      const { data } = await worker.recognize(upscaledDataUrl);
+      const result = await Promise.race([recognition, timeout]);
       broadcast('ready');
-      const text = (data.text || '').replace(/\s+/g, ' ').trim();
-      const confidence = typeof data.confidence === 'number' ? data.confidence : 0;
-      sendResponse({ ok: true, text, confidence });
+      sendResponse(result);
     } catch (err) {
+      abandoned = true;
+      workerPromise = null;
+      if (worker) { try { await worker.terminate?.(); } catch {} }
       sendResponse({ ok: false, error: err.message || String(err) });
-    }
-  })();
+    } finally { clearTimeout(timer); }
+  });
+  recognitionQueue = job.catch(() => {});
   return true;
 });

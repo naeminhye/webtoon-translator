@@ -14,6 +14,26 @@
 (function (global) {
   'use strict';
 
+  const inContentScript = typeof window !== 'undefined' && location.protocol !== 'chrome-extension:';
+  async function remoteCall(provider, operation, payload) {
+    const response = await chrome.runtime.sendMessage({ type: 'LLM_REQUEST', payload: { provider, operation, ...payload } });
+    if (!response?.ok) throw new Error(response?.error || 'Provider request failed');
+    return response.text;
+  }
+  let activeRequests = 0;
+  const waitingRequests = [];
+  async function apiFetch(url, options) {
+    if (activeRequests >= 3) await new Promise(resolve => waitingRequests.push(resolve));
+    activeRequests++;
+    try {
+      return await fetch(url, { ...options, signal: AbortSignal.timeout(60000) });
+    } finally {
+      activeRequests--;
+      waitingRequests.shift()?.();
+    }
+  }
+
+
   class LlmAdapter {
     constructor({ id, label, modelPlaceholder }) {
       this.id               = id;               // stored value, e.g. 'openai'
@@ -35,17 +55,20 @@
       super({ id: 'openai', label: 'OpenAI', modelPlaceholder: 'gpt-4o-mini' });
     }
     async callApi(apiKey, model, prompt) {
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      if (inContentScript) return remoteCall(this.id, 'text', { prompt });
+      const res = await apiFetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }] }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error?.message || `OpenAI HTTP ${res.status}`);
+      if (data.choices?.[0]?.finish_reason === 'length') throw new Error('Provider truncated the translation');
       return data.choices?.[0]?.message?.content ?? '';
     }
     async callVisionApi(apiKey, model, base64Data, mimeType, prompt) {
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      if (inContentScript) return remoteCall(this.id, 'vision', { prompt, base64Data, mimeType });
+      const res = await apiFetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, messages: [{ role: 'user', content: [
@@ -55,6 +78,7 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error?.message || `OpenAI HTTP ${res.status}`);
+      if (data.choices?.[0]?.finish_reason === 'length') throw new Error('Provider truncated the translation');
       return data.choices?.[0]?.message?.content ?? '';
     }
   }
@@ -64,34 +88,38 @@
       super({ id: 'anthropic', label: 'Anthropic', modelPlaceholder: 'claude-haiku-4-5-20251001' });
     }
     async callApi(apiKey, model, prompt) {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
+      if (inContentScript) return remoteCall(this.id, 'text', { prompt });
+      const res = await apiFetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: {
           'x-api-key': apiKey,
           'anthropic-version': '2023-06-01',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ model, max_tokens: 1024, messages: [{ role: 'user', content: prompt }] }),
+        body: JSON.stringify({ model, max_tokens: 4096, messages: [{ role: 'user', content: prompt }] }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error?.message || `Anthropic HTTP ${res.status}`);
+      if (data.stop_reason === 'max_tokens') throw new Error('Provider truncated the translation');
       return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('') || '';
     }
     async callVisionApi(apiKey, model, base64Data, mimeType, prompt) {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
+      if (inContentScript) return remoteCall(this.id, 'vision', { prompt, base64Data, mimeType });
+      const res = await apiFetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: {
           'x-api-key': apiKey,
           'anthropic-version': '2023-06-01',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ model, max_tokens: 1024, messages: [{ role: 'user', content: [
+        body: JSON.stringify({ model, max_tokens: 4096, messages: [{ role: 'user', content: [
           { type: 'image', source: { type: 'base64', media_type: mimeType, data: base64Data } },
           { type: 'text', text: prompt },
         ] }] }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error?.message || `Anthropic HTTP ${res.status}`);
+      if (data.stop_reason === 'max_tokens') throw new Error('Provider truncated the translation');
       return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('') || '';
     }
   }
@@ -105,6 +133,7 @@
       super({ id: 'gemini', label: 'Gemini', modelPlaceholder: 'gemini-2.5-flash' });
     }
     _extractText(data) {
+      if (data.candidates?.[0]?.finishReason === 'MAX_TOKENS') throw new Error('Provider truncated the translation');
       // Filter flagged thinking parts (thought:true), then take only the last text part.
       // Gemini 2.5 thinking models sometimes emit reasoning as an unflagged first part
       // followed by the actual answer as a second part — joining all would include the reasoning.
@@ -113,8 +142,9 @@
       return texts[texts.length - 1] ?? '';
     }
     async callApi(apiKey, model, prompt) {
+      if (inContentScript) return remoteCall(this.id, 'text', { prompt });
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
@@ -124,8 +154,9 @@
       return this._extractText(data);
     }
     async callVisionApi(apiKey, model, base64Data, mimeType, prompt) {
+      if (inContentScript) return remoteCall(this.id, 'vision', { prompt, base64Data, mimeType });
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ contents: [{ parts: [

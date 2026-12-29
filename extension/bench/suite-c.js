@@ -67,6 +67,7 @@ async function configureStorageForRun({ ocrProvider }) {
     // already overridden to ignore providerId entirely.
     'wt:byok-provider': 'openai',
     'wt:byok-key': 'bench-fake-key',
+    'wt:byok-configured': true, // normally mirrored by the background worker
     'wt:byok-model': 'bench-model',
   });
 }
